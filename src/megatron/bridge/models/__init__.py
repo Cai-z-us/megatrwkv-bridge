@@ -232,6 +232,7 @@ from megatron.bridge.models.qwen_vl.modelling_qwen3_vl import (
     Qwen3VLMoEModelProvider,
 )
 from megatron.bridge.models.rwkv7 import RWKV7Bridge, RWKV7Model, RWKV7ModelBuilder, RWKV7ModelConfig
+from megatron.bridge.models.rwkv7s import RWKV7SBridge, RWKV7SModel, RWKV7SModelBuilder, RWKV7SModelConfig
 from megatron.bridge.models.sarvam import (
     SarvamMLABridge,
     SarvamMoEBridge,
@@ -397,4 +398,8 @@ __all__ = [
     "RWKV7Model",
     "RWKV7ModelBuilder",
     "RWKV7ModelConfig",
+    "RWKV7SBridge",
+    "RWKV7SModel",
+    "RWKV7SModelBuilder",
+    "RWKV7SModelConfig",
 ] + _BAGEL_EXPORTS

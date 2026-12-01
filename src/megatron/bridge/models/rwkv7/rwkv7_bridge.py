@@ -23,7 +23,35 @@ from megatron.bridge.models.conversion.peft_bridge import (
 from megatron.bridge.models.rwkv7.modeling_rwkv7 import RWKV7Model
 from megatron.bridge.models.rwkv7.rwkv7_config import RWKV7ModelConfig
 from megatron.bridge.models.transformer_config import TransformerConfig
-from megatron.bridge.peft.rwkv7 import _RWKV7LoRALinear
+from megatron.bridge.peft.rwkv7 import _normalize_nora_a, _RWKV7LoRALinear
+
+
+_ATTENTION_PARAMS = (
+    "x_r",
+    "x_w",
+    "x_k",
+    "x_v",
+    "x_a",
+    "x_g",
+    "w0",
+    "w1",
+    "w2",
+    "a0",
+    "a1",
+    "a2",
+    "v0",
+    "v1",
+    "v2",
+    "g1",
+    "g2",
+    "k_k",
+    "k_a",
+    "r_k",
+    "r_proj.weight",
+    "k_proj.weight",
+    "v_proj.weight",
+    "o_proj.weight",
+)
 
 
 @MegatronModelBridge.register_bridge(source="RwkvForCausalLM", target=RWKV7Model, model_type="rwkv")
@@ -46,7 +74,7 @@ class RWKV7Bridge(MegatronModelBridge):
 
     def _merge_lora_adapter_weights(
         self,
-        megatron_model: list[RWKV7Model],
+        megatron_model: list[Any],
         converted_weights_dict: dict[str, torch.Tensor],
         adapter_weights: list[AdapterWeight],
     ) -> dict[str, torch.Tensor]:
@@ -58,8 +86,7 @@ class RWKV7Bridge(MegatronModelBridge):
             if "default" in module.merged_adapters:
                 continue
             if module.use_nora["default"]:
-                a = adapter.linear_in_weight.weight.float()
-                a = a / (a.norm(dim=0, keepdim=True) + 1e-6)
+                a = _normalize_nora_a(adapter.linear_in_weight.weight)
                 adapter = replace(adapter, linear_in_weight=adapter.linear_in_weight._replace(weight=a))
             weights.append(adapter)
         if not weights:
@@ -68,7 +95,7 @@ class RWKV7Bridge(MegatronModelBridge):
 
     def build_adapter_conversion_tasks(
         self,
-        megatron_model: RWKV7Model | list[RWKV7Model],
+        megatron_model: Any,
         exclude_adapter_base_prefixes: Iterable[str] | None = None,
     ) -> dict[str, list[AdapterWeightConversionTask]]:
         """Use native PEFT A/B parameters with Bridge's replicated export tasks.
@@ -137,26 +164,28 @@ class RWKV7Bridge(MegatronModelBridge):
         """Preserve all RWKV architecture fields and configure BF16 training."""
         if getattr(hf_config, "architecture_version", None) != "rwkv7":
             raise ValueError("Expected transformers-rwkv architecture_version='rwkv7'.")
-        hf_config.validate_architecture()
+        from transformers import RwkvConfig
+
+        validated = RwkvConfig(**hf_config.to_dict())
         return RWKV7ModelConfig(
-            hf_config=hf_config.to_dict(),
+            hf_config=validated.to_dict(),
             transformer=TransformerConfig(
-                num_layers=hf_config.num_hidden_layers,
-                hidden_size=hf_config.hidden_size,
-                num_attention_heads=hf_config.num_attention_heads,
-                ffn_hidden_size=hf_config.intermediate_size,
-                kv_channels=hf_config.head_size,
+                num_layers=validated.num_hidden_layers,
+                hidden_size=validated.hidden_size,
+                num_attention_heads=validated.num_attention_heads,
+                ffn_hidden_size=validated.intermediate_size,
+                kv_channels=validated.head_size,
                 normalization="LayerNorm",
-                layernorm_epsilon=hf_config.layer_norm_epsilon,
+                layernorm_epsilon=validated.layer_norm_epsilon,
                 params_dtype=torch.bfloat16,
                 bf16=True,
                 gradient_accumulation_fusion=False,
             ),
-            vocab_size=hf_config.vocab_size,
-            seq_length=hf_config.context_length,
+            vocab_size=validated.vocab_size,
+            seq_length=validated.context_length,
             should_pad_vocab=False,
             position_embedding_type="none",
-            share_embeddings_and_output_weights=False,
+            share_embeddings_and_output_weights=bool(validated.tie_word_embeddings),
         )
 
     @classmethod
@@ -164,40 +193,23 @@ class RWKV7Bridge(MegatronModelBridge):
         """Restore the original HF architecture for export."""
         return model_config.resolved_hf_config()
 
-    def mapping_registry(self) -> MegatronMappingRegistry:
-        """Map unchanged HF parameter names under the replica's ``hf`` prefix."""
+    @classmethod
+    def _base_param_names(cls) -> list[str]:
+        """Return shared HF parameter names for RWKV-7 embeddings, TimeMix, norms, and MTP."""
         names = ["model.embed_tokens.weight", "lm_head.weight"]
         for norm in ("model.embedding_norm", "model.norm"):
             names.extend(f"{norm}.{param}" for param in ("weight", "bias"))
         for norm in ("input_layernorm", "post_attention_layernorm", "linear_attn.g_norm"):
             names.extend(f"model.layers.*.{norm}.{param}" for param in ("weight", "bias"))
-        attention_params = (
-            "x_r",
-            "x_w",
-            "x_k",
-            "x_v",
-            "x_a",
-            "x_g",
-            "w0",
-            "w1",
-            "w2",
-            "a0",
-            "a1",
-            "a2",
-            "v0",
-            "v1",
-            "v2",
-            "g1",
-            "g2",
-            "k_k",
-            "k_a",
-            "r_k",
-            "r_proj.weight",
-            "k_proj.weight",
-            "v_proj.weight",
-            "o_proj.weight",
-        )
-        names.extend(f"model.layers.*.linear_attn.{param}" for param in attention_params)
+        names.extend(f"model.layers.*.linear_attn.{param}" for param in _ATTENTION_PARAMS)
+        for norm in ("mtp.norm_h", "mtp.norm_e", "mtp.norm_mlp", "mtp.norm_out"):
+            names.extend(f"{norm}.{param}" for param in ("weight", "bias"))
+        names.extend(f"mtp.{param}.weight" for param in ("proj", "gate", "up", "down"))
+        return names
+
+    def mapping_registry(self) -> MegatronMappingRegistry:
+        """Map unchanged HF parameter names under the replica's ``hf`` prefix."""
+        names = self._base_param_names()
         names.extend(f"model.layers.*.mlp.{param}" for param in ("x_k", "key.weight", "value.weight"))
         return MegatronMappingRegistry(
             *(ReplicatedMapping(megatron_param=f"hf.{name}", hf_param=name) for name in names)

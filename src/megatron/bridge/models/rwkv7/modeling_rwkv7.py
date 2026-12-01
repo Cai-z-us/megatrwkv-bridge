@@ -7,6 +7,7 @@ from functools import partial
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import make_sharded_tensor_for_checkpoint
 from torch.utils.checkpoint import checkpoint
@@ -14,7 +15,75 @@ from torch.utils.checkpoint import checkpoint
 from megatron.bridge.models.rwkv7.rwkv7_config import RWKV7ModelConfig
 
 
-class RWKV7Model(MegatronModule):
+class _RWKV7ReplicaBase(MegatronModule):
+    """Shared Megatron replica lifecycle for HF-backed RWKV-7/7S models."""
+
+    hf: Any
+
+    def _configure_replica(
+        self, model_config: RWKV7ModelConfig, pg_collection: Any, *, share_embeddings_and_output_weights: bool
+    ) -> None:
+        self.head_chunk_size = model_config.head_chunk_size
+        self.infctx_chunk_size = model_config.infctx_chunk_size
+        self.detach_infctx_state = model_config.detach_infctx_state
+        self.checkpoint_infctx = model_config.checkpoint_infctx
+        if model_config.checkpoint_layers:
+            self.hf.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        if model_config.checkpoint_tmix:
+            for layer in self.hf.model.layers:
+                layer.linear_attn.forward = partial(checkpoint, layer.linear_attn.forward, use_reentrant=False)
+        self.pg_collection = pg_collection
+        self.pre_process = self.post_process = True
+        self.share_embeddings_and_output_weights = share_embeddings_and_output_weights
+        self.vp_stage = None
+
+    def set_input_tensor(self, input_tensor: Any) -> None:
+        """Accept the pipeline scheduler's empty input on a complete replica."""
+        self.input_tensor = input_tensor
+
+    def merge_lora(self) -> None:
+        """Merge LoRA/NoRA into base projections before full-model HF export.
+
+        This changes the model in place; save adapter checkpoints before merging.
+        """
+        from peft.tuners.lora.layer import Linear
+
+        for module in list(self.hf.modules()):
+            for name, child in list(module.named_children()):
+                if isinstance(child, Linear):
+                    child.merge()
+                    setattr(module, name, child.get_base_layer())
+
+    def _head_loss(self, hidden: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec, load_flash_rwkv2
+
+        spec = flash_rwkv2_linear_spec(self.hf.lm_head)
+        if spec is None:
+            logits = self.hf.lm_head(hidden.to(self.hf.model.norm.weight.dtype)).float()
+            return F.cross_entropy(logits.transpose(1, 2), labels, ignore_index=-100, reduction="none")
+        weight, a, b, scale, nora = spec
+        flash = load_flash_rwkv2()
+        return flash.pretrain_head_ce_bf16(
+            hidden.contiguous(),
+            weight,
+            labels.contiguous(),
+            chunk_rows=self.head_chunk_size or labels.numel(),
+            lora_a=a,
+            lora_b=b,
+            lora_scale=scale,
+            use_nora=nora,
+        )
+
+    def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None) -> dict:
+        """Save every base, adapter, and buffer tensor as a DP-replicated tensor."""
+        return {
+            prefix + name: make_sharded_tensor_for_checkpoint(param, prefix + name, prepend_offsets=sharded_offsets)
+            for name, param in self.state_dict(keep_vars=True).items()
+            if not name.endswith("_extra_state")
+        }
+
+
+class RWKV7Model(_RWKV7ReplicaBase):
     """A complete RWKV-7 replica using transformers-rwkv and FlashRWKV2.
 
     Labels follow Megatron's convention: the dataset has already shifted them.
@@ -29,6 +98,9 @@ class RWKV7Model(MegatronModule):
         hf_config = RwkvConfig(**model_config.resolved_hf_config())
         if getattr(hf_config, "architecture_version", None) != "rwkv7":
             raise ValueError("RWKV7 requires transformers-rwkv with its RWKV-7 implementation.")
+        if getattr(hf_config, "train_mtp", False) or getattr(hf_config, "mtp_loss_scaling_factor", 0.0) > 0:
+            raise ValueError("RWKV7Model does not support train_mtp or auxiliary mtp_loss_scaling_factor.")
+
         if model_config.perform_initialization:
             self.hf = RwkvForCausalLM(hf_config).to(dtype=torch.bfloat16)
         else:
@@ -40,36 +112,16 @@ class RWKV7Model(MegatronModule):
                 else torch.device("cuda", torch.cuda.current_device())
             )
             self.hf.to_empty(device=device)
-        self.head_chunk_size = model_config.head_chunk_size
-        self.infctx_chunk_size = model_config.infctx_chunk_size
-        self.detach_infctx_state = model_config.detach_infctx_state
-        self.checkpoint_infctx = model_config.checkpoint_infctx
-        if model_config.checkpoint_layers:
-            self.hf.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        if model_config.checkpoint_tmix:
-            for layer in self.hf.model.layers:
-                layer.linear_attn.forward = partial(checkpoint, layer.linear_attn.forward, use_reentrant=False)
-        self.pg_collection = pg_collection
-        self.pre_process = self.post_process = True
-        self.share_embeddings_and_output_weights = False
-        self.vp_stage = None
+            if hf_config.tie_word_embeddings:
+                self.hf.tie_weights()
 
-    def set_input_tensor(self, input_tensor: Any) -> None:
-        """Accept the pipeline scheduler's empty input on a complete replica."""
-        self.input_tensor = input_tensor
+        if getattr(self.hf, "mtp", None) is not None:
+            for param in self.hf.mtp.parameters():
+                param.requires_grad_(False)
 
-    def merge_lora(self) -> None:
-        """Merge LoRA into base projections before full-model HF export.
-
-        This changes the model in place; save adapter checkpoints before merging.
-        """
-        from peft.tuners.lora.layer import Linear
-
-        for module in list(self.hf.modules()):
-            for name, child in list(module.named_children()):
-                if isinstance(child, Linear):
-                    child.merge()
-                    setattr(module, name, child.get_base_layer())
+        self._configure_replica(
+            model_config, pg_collection, share_embeddings_and_output_weights=bool(hf_config.tie_word_embeddings)
+        )
 
     def forward(
         self,
@@ -91,9 +143,10 @@ class RWKV7Model(MegatronModule):
         if attention_mask is not None and attention_mask.ndim != 2:
             raise ValueError("Set dataset.create_attention_mask=False for RWKV7.")
         if self.infctx_chunk_size and labels is not None:
-            if inputs_embeds is not None or attention_mask is not None:
+            if input_ids is None or inputs_embeds is not None or attention_mask is not None:
                 raise ValueError("State-passing training accepts unpacked token IDs with no padding mask.")
-            losses, states = [], ()
+            losses: list[torch.Tensor] = []
+            states: tuple[torch.Tensor, ...] = ()
             for start in range(0, input_ids.shape[1], self.infctx_chunk_size):
                 args = (
                     input_ids[:, start : start + self.infctx_chunk_size],
@@ -101,12 +154,11 @@ class RWKV7Model(MegatronModule):
                     *states,
                 )
                 if self.checkpoint_infctx and torch.is_grad_enabled():
-                    loss, *states = checkpoint(self._forward_chunk, *args, use_reentrant=False)
+                    loss, *next_states = checkpoint(self._forward_chunk, *args, use_reentrant=False)
                 else:
-                    loss, *states = self._forward_chunk(*args)
+                    loss, *next_states = self._forward_chunk(*args)
                 losses.append(loss)
-                if self.detach_infctx_state:
-                    states = tuple(state.detach() for state in states)
+                states = tuple(state.detach() if self.detach_infctx_state else state for state in next_states)
             return torch.cat(losses, dim=1)
         if labels is not None:
             hidden = self.hf.model(
@@ -125,37 +177,14 @@ class RWKV7Model(MegatronModule):
             use_cache=False,
         ).logits.float()
 
-    def _head_loss(self, hidden: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec, load_flash_rwkv2
-
-        weight, a, b, scale, nora = flash_rwkv2_linear_spec(self.hf.lm_head)
-        flash = load_flash_rwkv2("pretrain_head_ce_bf16", hidden, "head loss")
-        return flash.pretrain_head_ce_bf16(
-            hidden.contiguous(),
-            weight,
-            labels.contiguous(),
-            chunk_rows=self.head_chunk_size or labels.numel(),
-            lora_a=a,
-            lora_b=b,
-            lora_scale=scale,
-            use_nora=nora,
-        )
-
     def _forward_chunk(self, tokens: torch.Tensor, labels: torch.Tensor, *states: torch.Tensor) -> tuple:
         from transformers.models.rwkv.modeling_rwkv import RwkvCache
 
         cache = RwkvCache(self.hf.config)
         for index in range(len(states) // 3):
             cache.update_layer(index, *states[index * 3 : index * 3 + 3], training=True)
-        hidden = self.hf.model(input_ids=tokens, past_key_values=cache, use_cache=True).last_hidden_state
+        hidden = self.hf.model(input_ids=tokens, cache=cache, use_cache=True).last_hidden_state
         next_states = tuple(
             state for index in range(len(self.hf.model.layers)) for state in cache.layer_states(index, hidden)
         )
         return self._head_loss(hidden, labels), *next_states
-
-    def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None) -> dict:
-        """Save every base and adapter parameter as a DP-replicated tensor."""
-        return {
-            prefix + name: make_sharded_tensor_for_checkpoint(param, prefix + name, prepend_offsets=sharded_offsets)
-            for name, param in self.state_dict(keep_vars=True).items()
-        }

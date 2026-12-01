@@ -15,6 +15,12 @@ from megatron.bridge.peft.base import PEFT
 from megatron.bridge.peft.module_matcher import ModuleMatcher
 
 
+def _normalize_nora_a(weight: torch.Tensor) -> torch.Tensor:
+    """Column-normalize a NoRA A matrix in FP32 to match FlashRWKV2's fused kernel."""
+    a = weight.float()
+    return a / (a.norm(dim=0, keepdim=True) + 1e-6)
+
+
 class _RWKV7LoRALinear(Linear):
     """Expose Bridge's adapter enable/disable API on a HF PEFT layer."""
 
@@ -34,16 +40,14 @@ class _RWKV7LoRALinear(Linear):
         """Merge using the same column-normalized A as the NoRA fused operator."""
         if not getattr(self, "use_nora", {}).get(adapter, False):
             return super().get_delta_weight(adapter)
-        a = self.lora_A[adapter].weight.float()
-        a = a / (a.norm(dim=0, keepdim=True) + 1e-6)
+        a = _normalize_nora_a(self.lora_A[adapter].weight)
         return (self.lora_B[adapter].weight.float() @ a * self.scaling[adapter]).to(self.get_base_layer().weight.dtype)
 
     def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         """Use normalized A for direct module calls as well as fused execution."""
         if not getattr(self, "use_nora", {}).get("default", False) or self.disable_adapters or self.merged:
             return super().forward(x, *args, **kwargs)
-        a = self.lora_A["default"].weight.float()
-        a = (a / (a.norm(dim=0, keepdim=True) + 1e-6)).to(x.dtype)
+        a = _normalize_nora_a(self.lora_A["default"].weight).to(x.dtype)
         b = self.lora_B["default"].weight.to(x.dtype)
         return self.base_layer(x) + F.linear(F.linear(x, a), b) * self.scaling["default"]
 
@@ -77,3 +81,16 @@ class RWKV7LoRA(PEFT, ModuleMatcher):
         )
         result.use_nora = {"default": self.use_nora}
         return result
+
+
+@dataclass
+class RWKV7SLoRA(RWKV7LoRA):
+    """LoRA/NoRA for RWKV-7S TimeMix and shared-expert linear projections.
+
+    Targets TimeMix ``r_proj/k_proj/v_proj/o_proj`` (fused via FlashRWKV2) and
+    ``shared_experts.{up_proj,down_proj}`` (bias-free ``nn.Linear`` layers).
+    """
+
+    target_modules: list[str] = field(
+        default_factory=lambda: ["r_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"]
+    )

@@ -1,0 +1,83 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""HF config and lossless replicated weight mapping for RWKV-7S."""
+
+import torch
+from transformers import PretrainedConfig
+
+from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.conversion.param_mapping import ReplicatedMapping
+from megatron.bridge.models.rwkv7.rwkv7_bridge import RWKV7Bridge
+from megatron.bridge.models.rwkv7s.modeling_rwkv7s import RWKV7SModel
+from megatron.bridge.models.rwkv7s.rwkv7s_config import RWKV7SModelConfig
+from megatron.bridge.models.transformer_config import TransformerConfig
+
+
+_RWKV7S_MLP_PARAMS = (
+    "x_k",
+    "gate.weight",
+    "gate.e_score_correction_bias",
+    "experts.up_proj",
+    "experts.down_proj",
+    "shared_experts.up_proj.weight",
+    "shared_experts.down_proj.weight",
+    "s_emb.weight",
+    "s1",
+    "s2",
+    "s0",
+    "rosa_emb.weight",
+    "rosa_proj.weight",
+)
+
+
+@MegatronModelBridge.register_bridge(source="Rwkv7sForCausalLM", target=RWKV7SModel, model_type="rwkv7s")
+class RWKV7SBridge(RWKV7Bridge):
+    """Bridge the RWKV-7S architecture provided by transformers-rwkv."""
+
+    MODEL_CONFIG_CLASS = RWKV7SModelConfig
+
+    def hf_config_to_model_config(self, hf_config: PretrainedConfig) -> RWKV7SModelConfig:
+        """Preserve all RWKV-7S architecture fields and configure BF16 training."""
+        if getattr(hf_config, "architecture_version", None) != "rwkv7s":
+            raise ValueError("Expected transformers-rwkv architecture_version='rwkv7s'.")
+        from transformers import Rwkv7sConfig
+
+        validated = Rwkv7sConfig(**hf_config.to_dict())
+        return RWKV7SModelConfig(
+            hf_config=validated.to_dict(),
+            transformer=TransformerConfig(
+                num_layers=validated.num_hidden_layers,
+                hidden_size=validated.hidden_size,
+                num_attention_heads=validated.num_attention_heads,
+                ffn_hidden_size=validated.shared_expert_intermediate_size,
+                kv_channels=validated.head_size,
+                num_moe_experts=validated.num_experts,
+                moe_ffn_hidden_size=validated.moe_intermediate_size,
+                moe_router_topk=validated.num_experts_per_tok,
+                moe_router_dtype="fp32",
+                moe_router_load_balancing_type="none",
+                moe_token_dispatcher_type="alltoall",
+                normalization="LayerNorm",
+                layernorm_epsilon=validated.layer_norm_epsilon,
+                params_dtype=torch.bfloat16,
+                bf16=True,
+                gradient_accumulation_fusion=False,
+            ),
+            vocab_size=validated.vocab_size,
+            seq_length=validated.context_length,
+            should_pad_vocab=False,
+            position_embedding_type="none",
+            share_embeddings_and_output_weights=bool(validated.tie_word_embeddings),
+        )
+
+    def mapping_registry(self) -> MegatronMappingRegistry:
+        """Map unchanged HF parameter and buffer names under the replica's ``hf`` prefix."""
+        names = [*self._base_param_names(), "model.loop_gate"]
+        names.extend(f"model.layers.*.mlp.{param}" for param in _RWKV7S_MLP_PARAMS)
+        for head in ("autodeco.temp_fc1", "autodeco.temp_fc2", "autodeco.top_p_fc1", "autodeco.top_p_fc2"):
+            names.extend(f"{head}.{param}" for param in ("weight", "bias"))
+        return MegatronMappingRegistry(
+            *(ReplicatedMapping(megatron_param=f"hf.{name}", hf_param=name) for name in names)
+        )

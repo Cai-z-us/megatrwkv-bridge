@@ -1,0 +1,97 @@
+# RWKV-7S sparse MoE pretraining, continued pretraining, LoRA and NoRA
+
+RWKV-7S reuses `transformers-rwkv` (`Rwkv7sForCausalLM`) and `FlashRWKV2`
+operators (including `pretrain_tmix_wkv_prepare_from_kv_bf16`,
+`pretrain_cmix_tokenshift_bf16`, `pretrain_cmix_deepembed_rosa_bf16`, and
+`pretrain_head_ce_bf16`) through Megatron Bridge's `AutoBridge`, `ModelConfig`,
+`ModelBuilder`, training loop, PEFT, and distributed checkpoint interfaces.
+
+## Runtime
+
+Use this project's uv-managed environment and pinned Megatron-LM submodule.
+RWKV-7S training uses
+[FlashRWKV2 0.2.0a5](https://github.com/rwkv-rs/FlashRWKV2/commit/99a47dc8c3d35191c0d7ccad664d4d223a8aa409)
+(`main` with RWKV-7S P0/P1/T0/T1 operators) and the matching
+[transformers-rwkv](https://github.com/rwkv-rs/transformers-rwkv/tree/feat/rwkv7s)
+`feat/rwkv7s` branch:
+
+```bash
+timeout 300s uv --no-config pip install --python .venv/bin/python \
+  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@99a47dc8c3d35191c0d7ccad664d4d223a8aa409' \
+  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@735b7874e128778bae95cbf7f7698bcedafcdc0b'
+```
+
+Run the examples with `uv run --no-sync` to retain the installed RWKV runtime.
+The HF config must specify `model_type="rwkv7s"` and
+`architecture_version="rwkv7s"`.
+
+## Precision and strict FP32 tensors
+
+- Model weights and activations use BF16 (`wkv_mode="fp32io16"`).
+- `model.loop_gate`, `model.layers.*.mlp.gate.weight`, and persistent buffer
+  `model.layers.*.mlp.gate.e_score_correction_bias` are explicitly marked with
+  `mark_keep_in_fp32` so they stay in FP32 even under `Float16Module`.
+- Pass `--use-te-projections` for full-parameter TransformerEngine
+  FP8/MXFP8/NVFP4 QAT on TimeMix `r_proj/k_proj/v_proj/o_proj` and
+  `shared_experts.{up_proj,down_proj}`; `Rwkv7sAttention` automatically routes
+  through FlashRWKV2's fused T0 kernel `pretrain_tmix_wkv_prepare_from_kv_bf16`
+  and decoupled `pretrain_tmix_readout_bf16(..., output_weight=None)`.
+
+## Smoke test and training
+
+Single-GPU smoke test:
+
+```bash
+timeout 600s uv run --no-sync python -m torch.distributed.run --nproc_per_node=1 \
+  examples/models/rwkv7s/train.py --profile generic \
+  --config examples/models/rwkv7s/tiny-config.json \
+  --mock --output runs/rwkv7s-smoke --steps 10
+```
+
+Continued pretraining from a converted RWKV-7S checkpoint (e.g. `y224`,
+34.57B A3.76B, 32 layers, 224 experts, top-4, DeepEmbed 16, ROSA 128) on
+8× RTX PRO 6000 with Megatron FSDP `optim_grads` and aux-loss-free router bias
+updates:
+
+```bash
+timeout 24h uv run --no-sync python -m torch.distributed.run --standalone --nproc_per_node=8 \
+  examples/models/rwkv7s/train.py --profile pro6000x8 \
+  --config HF_CHECKPOINT_DIRECTORY/config.json \
+  --base HF_CHECKPOINT_DIRECTORY --full-parameter \
+  --data DATA_PREFIX --seq-length 4096 \
+  --router-bias-update-rate 1e-3 \
+  --output runs/rwkv7s-y224 --steps 10000 \
+  --export-hf runs/rwkv7s-y224-hf
+```
+
+## Optimizer partition (SSO vs AdamW)
+
+Use `megatron.bridge.recipes.rwkv7s.rwkv7s_sso_param_group` to partition
+parameters according to the `dense2sparse-rwkv` SSO contract:
+
+- **SSO**: `shared_experts.{up_proj,down_proj}.weight`,
+  `experts.{up_proj,down_proj}` (per-expert matrix retraction), TimeMix
+  `r_proj/k_proj/v_proj/o_proj.weight`, and `DeepEmbed.s1`.
+- **AdamW**: `embed_tokens`, `lm_head`, `s_emb`, `rosa_emb`, TimeMix low-rank
+  controls (`w1/w2`, `a1/a2`, `v1/v2`, `g1/g2`), norms, token shifts, 1D
+  controls, FP32 `mlp.gate.weight` and `loop_gate`, `s2`, `s0`, `rosa_proj`,
+  `autodeco.*`, and `mtp.*`.
+
+## Direct HF conversion
+
+```python
+from megatron.bridge import AutoBridge
+
+bridge = AutoBridge.from_hf_pretrained("HF_CHECKPOINT_DIRECTORY")
+config = bridge.get_model_config()
+config.perform_initialization = False
+models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
+bridge.save_hf_pretrained(models, "HF_EXPORT_DIRECTORY")
+```
+
+## Tests
+
+```bash
+timeout 300s uv run --no-sync python -m pytest tests/unit_tests/models/test_rwkv7s.py -q
+timeout 600s uv run --no-sync python -m pytest tests/functional_tests/test_rwkv7s.py -q
+```
