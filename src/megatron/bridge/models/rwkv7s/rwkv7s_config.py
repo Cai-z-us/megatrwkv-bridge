@@ -14,13 +14,13 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     """RWKV-7S architecture plus Megatron training and serialization settings.
 
     The HF configuration stores RWKV-7S-specific MoE, DeepEmbed, ROSA, loop,
-    AutoDeco, LightMTP, and TimeMix rank fields; the nested transformer
+    AutoDeco, and TimeMix rank fields. The nested transformer
     configuration owns distributed training settings.
     """
 
     builder: ClassVar[str] = "megatron.bridge.models.rwkv7s.RWKV7SModelBuilder"
     freeze_inactive_modules: bool = True
-    """Freeze modules excluded from the active loss (AutoDeco, unused MTP, unused loop_gate)."""
+    """Freeze parameters that receive no gradient under the configured loss mode."""
     router_bias_update_rate: float = 0.0
     """Aux-loss-free sigmoid router bias update step size; zero disables updates."""
     use_te_projections: bool = False
@@ -54,8 +54,8 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
         """Estimate active full-parameter training FLOPs with linear sequence scaling.
 
         Uses forward plus two backward passes over active TimeMix, MoE (shared +
-        top-k routed), router, DeepEmbed, ROSA, LM head, and optional LightMTP
-        projections. Elementwise operations and LoRA GEMMs are omitted.
+        top-k routed), router, DeepEmbed, ROSA, and LM head projections.
+        Elementwise operations and LoRA GEMMs are omitted.
         """
         c = self.resolved_hf_config()
         h, layers = c["hidden_size"], c["num_hidden_layers"]
@@ -70,9 +70,6 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
         matrices += (layers - 1) * 2 * h * c["v_low_rank_dim"]
         matrices += layers * (2 * h * deep_embed + deep_embed * deep_embed + h * rosa)
         matrices += h * c["vocab_size"]
-        if c.get("train_mtp", False) or c.get("mtp_loss_scaling_factor", 0.0) > 0:
-            mtp_ffn = c["mtp_intermediate_size"]
-            matrices += c["mtp_depth"] * (2 * h * h + 3 * h * mtp_ffn + h * c["vocab_size"])
 
         # DPLR WKV-7 recurrence per layer: 9 FLOPs per state entry per token.
         recurrent = layers * 9 * h * c["head_size"]

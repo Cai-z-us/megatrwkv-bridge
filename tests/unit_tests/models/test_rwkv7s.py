@@ -51,7 +51,6 @@ def hf_config():
         routed_scaling_factor=2.0,
         deep_embed_dim=4,
         rosa_dim=8,
-        mtp_depth=2,
         architectures=["Rwkv7sForCausalLM"],
     )
 
@@ -81,10 +80,7 @@ def test_builder_config_roundtrip(hf_config):
     assert restored.resolved_hf_config() == cfg.resolved_hf_config()
     assert RWKV7SBridge.megatron_to_hf_config(cfg)["architecture_version"] == "rwkv7s"
     assert cfg.position_embedding_type == "none" and not cfg.should_pad_vocab
-    base_flops = cfg._get_num_floating_point_operations_with_runtime_stats(batch_size=2)
-    assert base_flops > 0
-    cfg.hf_config["mtp_loss_scaling_factor"] = 0.2
-    assert cfg._get_num_floating_point_operations_with_runtime_stats(batch_size=2) > base_flops
+    assert cfg._get_num_floating_point_operations_with_runtime_stats(batch_size=2) > 0
 
     cfg.num_layers = 4
     cfg.num_moe_experts = 8
@@ -158,7 +154,6 @@ def test_inactive_module_freezing(hf_config):
     single = RWKV7SModel(RWKV7SBridge().hf_config_to_model_config(hf_config), Mock())
     assert not single.hf.model.loop_gate.requires_grad
     assert all(not p.requires_grad for p in single.hf.autodeco.parameters())
-    assert all(not p.requires_grad for p in single.hf.mtp.parameters())
     assert single.hf.model.layers[0].mlp.gate.weight.requires_grad
 
     two_round_cfg = Rwkv7sConfig(
@@ -167,19 +162,16 @@ def test_inactive_module_freezing(hf_config):
             "num_hidden_layers": 4,
             "loop_layer_index_start": 1,
             "loop_layer_index_end": 3,
-            "mtp_loss_scaling_factor": 0.1,
         }
     )
     two_round = RWKV7SModel(RWKV7SBridge().hf_config_to_model_config(two_round_cfg), Mock())
     assert two_round.hf.model.loop_gate.requires_grad
-    assert all(p.requires_grad for p in two_round.hf.mtp.parameters())
     assert all(not p.requires_grad for p in two_round.hf.autodeco.parameters())
 
-    for flag, prefix in (("train_autodeco", "autodeco."), ("train_mtp", "mtp.")):
-        mode_cfg = Rwkv7sConfig(**{**hf_config.to_dict(), flag: True})
-        mode_model = RWKV7SModel(RWKV7SBridge().hf_config_to_model_config(mode_cfg), Mock())
-        trainable = {n for n, p in mode_model.hf.named_parameters() if p.requires_grad}
-        assert trainable and all(n.startswith(prefix) for n in trainable)
+    autodeco_cfg = Rwkv7sConfig(**{**hf_config.to_dict(), "train_autodeco": True})
+    autodeco_model = RWKV7SModel(RWKV7SBridge().hf_config_to_model_config(autodeco_cfg), Mock())
+    trainable = {name for name, param in autodeco_model.hf.named_parameters() if param.requires_grad}
+    assert trainable and all(name.startswith("autodeco.") for name in trainable)
 
 
 @pytest.mark.parametrize("chunk_size", [0, 3])

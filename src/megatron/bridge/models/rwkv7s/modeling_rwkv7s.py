@@ -117,17 +117,13 @@ class RWKV7SModel(_RWKV7ReplicaBase):
     def _freeze_inactive_modules(self) -> None:
         """Freeze parameters that receive no gradient under the configured loss mode."""
         cfg = self.hf.config
-        if cfg.train_autodeco or cfg.train_mtp:
-            active_prefix = "autodeco." if cfg.train_autodeco else "mtp."
+        if cfg.train_autodeco:
             for name, param in self.hf.named_parameters():
-                if not name.startswith(active_prefix):
+                if not name.startswith("autodeco."):
                     param.requires_grad_(False)
             return
         for param in self.hf.autodeco.parameters():
             param.requires_grad_(False)
-        if cfg.mtp_loss_scaling_factor == 0.0:
-            for param in self.hf.mtp.parameters():
-                param.requires_grad_(False)
         if (cfg.loop_layer_index_start, cfg.loop_layer_index_end) == (0, 0):
             self.hf.model.loop_gate.requires_grad_(False)
 
@@ -214,9 +210,9 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         if attention_mask is not None and attention_mask.ndim != 2:
             raise ValueError("Set dataset.create_attention_mask=False for RWKV7S.")
 
-        if labels is not None and (self.hf.config.train_autodeco or self.hf.config.train_mtp):
+        if labels is not None and self.hf.config.train_autodeco:
             if self.infctx_chunk_size:
-                raise ValueError("AutoDeco/MTP standalone training does not support infctx chunking.")
+                raise ValueError("Standalone AutoDeco training does not support infctx chunking.")
             effective_labels = _mask_labels(labels, loss_mask)
             outputs = self.hf(
                 input_ids=input_ids,
@@ -234,8 +230,6 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         if self.infctx_chunk_size and labels is not None:
             if input_ids is None or inputs_embeds is not None or attention_mask is not None:
                 raise ValueError("State-passing training accepts unpacked token IDs with no padding mask.")
-            if self.hf.config.mtp_loss_scaling_factor > 0.0:
-                raise ValueError("Auxiliary LightMTP loss is not supported with infctx chunking.")
             if rosa_ids is None:
                 from transformers.models.rwkv7s.modeling_rwkv7s import compute_rwkv7s_rosa_ids
 
@@ -270,27 +264,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
                 rosa_ids=rosa_ids,
                 cu_seq_lens_q=cu_seq_lens_q,
             )
-            token_losses = self._head_loss(outputs.last_hidden_state, labels)
-            if self.hf.config.mtp_loss_scaling_factor > 0.0:
-                from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec
-
-                head_spec = flash_rwkv2_linear_spec(self.hf.lm_head)
-                effective_labels = _mask_labels(labels, loss_mask)
-                token_embeds = inputs_embeds if inputs_embeds is not None else self.hf.model.embed_tokens(input_ids)
-                mtp_loss = self.hf._mtp_loss(
-                    outputs.last_hidden_state,
-                    token_embeds,
-                    effective_labels,
-                    head_spec,
-                    head_spec is None,
-                    detach_head=False,
-                    shift_labels=effective_labels,
-                    cu_seq_lens_q=cu_seq_lens_q,
-                )
-                token_losses = token_losses + self._broadcast_scalar_loss(
-                    self.hf.config.mtp_loss_scaling_factor * mtp_loss, labels, loss_mask
-                )
-            return token_losses
+            return self._head_loss(outputs.last_hidden_state, labels)
 
         return self.hf(
             input_ids=input_ids,

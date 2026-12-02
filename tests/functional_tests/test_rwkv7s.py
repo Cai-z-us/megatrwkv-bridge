@@ -43,8 +43,6 @@ def _tiny_rwkv7s_config(*, two_round: bool = False) -> Rwkv7sConfig:
         norm_topk_prob=True,
         deep_embed_dim=8,
         rosa_dim=16,
-        mtp_depth=2,
-        mtp_loss_scaling_factor=0.0,
         architectures=["Rwkv7sForCausalLM"],
     )
 
