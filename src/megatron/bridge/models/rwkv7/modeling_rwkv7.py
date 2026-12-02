@@ -98,8 +98,6 @@ class RWKV7Model(_RWKV7ReplicaBase):
         hf_config = RwkvConfig(**model_config.resolved_hf_config())
         if getattr(hf_config, "architecture_version", None) != "rwkv7":
             raise ValueError("RWKV7 requires transformers-rwkv with its RWKV-7 implementation.")
-        if getattr(hf_config, "train_mtp", False) or getattr(hf_config, "mtp_loss_scaling_factor", 0.0) > 0:
-            raise ValueError("RWKV7Model does not support train_mtp or auxiliary mtp_loss_scaling_factor.")
 
         if model_config.perform_initialization:
             self.hf = RwkvForCausalLM(hf_config).to(dtype=torch.bfloat16)
@@ -114,10 +112,6 @@ class RWKV7Model(_RWKV7ReplicaBase):
             self.hf.to_empty(device=device)
             if hf_config.tie_word_embeddings:
                 self.hf.tie_weights()
-
-        if getattr(self.hf, "mtp", None) is not None:
-            for param in self.hf.mtp.parameters():
-                param.requires_grad_(False)
 
         self._configure_replica(
             model_config, pg_collection, share_embeddings_and_output_weights=bool(hf_config.tie_word_embeddings)

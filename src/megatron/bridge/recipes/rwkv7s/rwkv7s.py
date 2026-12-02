@@ -41,7 +41,7 @@ def rwkv7s_sso_param_group(param_name: str) -> Literal["sso", "adamw"]:
     - AdamW: embeddings, LM head, ``s_emb``, ``rosa_emb``, TimeMix low-rank
       controls (``w1/w2``, ``a1/a2``, ``v1/v2``, ``g1/g2``), norms, shifts,
       1D controls, FP32 router/loop weights, ``s2/s0/rosa_proj``, AutoDeco,
-      LightMTP, and LoRA adapters.
+      and LoRA adapters.
     """
     return "sso" if param_name.endswith(_SSO_SUFFIXES) else "adamw"
 

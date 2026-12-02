@@ -195,16 +195,13 @@ class RWKV7Bridge(MegatronModelBridge):
 
     @classmethod
     def _base_param_names(cls) -> list[str]:
-        """Return shared HF parameter names for RWKV-7 embeddings, TimeMix, norms, and MTP."""
+        """Return shared HF parameter names for embeddings, the LM head, TimeMix, and norms."""
         names = ["model.embed_tokens.weight", "lm_head.weight"]
         for norm in ("model.embedding_norm", "model.norm"):
             names.extend(f"{norm}.{param}" for param in ("weight", "bias"))
         for norm in ("input_layernorm", "post_attention_layernorm", "linear_attn.g_norm"):
             names.extend(f"model.layers.*.{norm}.{param}" for param in ("weight", "bias"))
         names.extend(f"model.layers.*.linear_attn.{param}" for param in _ATTENTION_PARAMS)
-        for norm in ("mtp.norm_h", "mtp.norm_e", "mtp.norm_mlp", "mtp.norm_out"):
-            names.extend(f"{norm}.{param}" for param in ("weight", "bias"))
-        names.extend(f"mtp.{param}.weight" for param in ("proj", "gate", "up", "down"))
         return names
 
     def mapping_registry(self) -> MegatronMappingRegistry:
