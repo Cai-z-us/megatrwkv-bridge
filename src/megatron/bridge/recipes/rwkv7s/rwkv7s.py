@@ -69,17 +69,29 @@ def rwkv7s_pretrain_config(
     peft: RWKV7SLoRA | None = None,
     use_megatron_fsdp: bool = False,
     router_bias_update_rate: float = 0.0,
-    use_te_projections: bool = False,
-    low_precision_mode: RWKV7SLowPrecisionMode = "bf16",
-    low_precision_edge_layers: int = 0,
+    use_te_projections: bool | None = None,
+    low_precision_mode: RWKV7SLowPrecisionMode | None = None,
+    low_precision_edge_layers: int | None = None,
 ) -> ConfigContainer:
-    """Build a data-parallel pretraining config with BF16 weights and optional TE QAT.
+    """Build a data-parallel config with BF16 weights and mixed NVFP4 full training.
 
+    PEFT defaults to BF16 compute with native projections.
     Configure the data source, tokenizer, output directories and training budget
     before calling ``pretrain`` or ``finetune``.
     """
     if router_bias_update_rate < 0:
         raise ValueError("router_bias_update_rate must be nonnegative.")
+
+    if peft is not None and (use_te_projections or low_precision_mode in ("fp8", "nvfp4_mixed")):
+        raise ValueError("RWKV-7S use_te_projections and low-precision modes cannot be combined with PEFT.")
+    if low_precision_mode is None:
+        low_precision_mode = "nvfp4_mixed" if peft is None and use_te_projections is not False else "bf16"
+    if use_te_projections is None:
+        use_te_projections = low_precision_mode != "bf16"
+    if not use_te_projections and low_precision_mode in ("fp8", "nvfp4_mixed"):
+        raise ValueError("RWKV-7S low_precision_mode requires use_te_projections for FP8 and NVFP4.")
+    if low_precision_edge_layers is None:
+        low_precision_edge_layers = 1 if low_precision_mode == "nvfp4_mixed" else 0
 
     cfg = vanilla_gpt_pretrain_config()
     hf_config = deepcopy(hf_config)
@@ -91,8 +103,6 @@ def rwkv7s_pretrain_config(
         low_precision_mode=low_precision_mode,
         low_precision_edge_layers=low_precision_edge_layers,
     )
-    if cfg.model.use_te_projections and peft is not None:
-        raise ValueError("RWKV-7S use_te_projections and low-precision modes cannot be combined with PEFT.")
     cfg.dataset.seq_length = hf_config.context_length
     cfg.dataset.create_attention_mask = False
     cfg.tokenizer.vocab_size = hf_config.vocab_size
@@ -121,12 +131,18 @@ def rwkv7s_peft_config(
     dim: int,
     alpha: int,
     use_nora: bool = False,
+    use_te_projections: bool | None = None,
+    low_precision_mode: RWKV7SLowPrecisionMode | None = None,
+    low_precision_edge_layers: int | None = None,
 ) -> ConfigContainer:
     """Build continued pretraining with frozen base weights and RWKV-7S LoRA/NoRA."""
     return rwkv7s_pretrain_config(
         hf_config,
         pretrained_checkpoint=pretrained_checkpoint,
         peft=RWKV7SLoRA(dim=dim, alpha=alpha, use_nora=use_nora),
+        use_te_projections=use_te_projections,
+        low_precision_mode=low_precision_mode,
+        low_precision_edge_layers=low_precision_edge_layers,
     )
 
 
@@ -137,9 +153,9 @@ def rwkv7s_8gpu_pro6000_config(
     peft: RWKV7SLoRA | None = None,
     use_megatron_fsdp: bool | None = None,
     router_bias_update_rate: float | None = None,
-    use_te_projections: bool = False,
-    low_precision_mode: RWKV7SLowPrecisionMode = "bf16",
-    low_precision_edge_layers: int = 0,
+    use_te_projections: bool | None = None,
+    low_precision_mode: RWKV7SLowPrecisionMode | None = None,
+    low_precision_edge_layers: int | None = None,
 ) -> ConfigContainer:
     """Build an RTX PRO 6000 Blackwell eight-GPU training recipe for RWKV-7S.
 

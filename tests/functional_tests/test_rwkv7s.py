@@ -4,6 +4,7 @@
 """Single-GPU RWKV-7S forward/backward parity, T0 TE projections, infctx ROSA, and roundtrip checks."""
 
 import json
+from dataclasses import replace
 
 import pytest
 import torch
@@ -18,7 +19,7 @@ from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.conversion.utils import persistent_buffers
-from megatron.bridge.models.rwkv7s import RWKV7SBridge, RWKV7SModel
+from megatron.bridge.models.rwkv7s import RWKV7SBridge, RWKV7SModel, RWKV7SModelConfig
 from megatron.bridge.models.rwkv7s.modeling_rwkv7s import _mark_rwkv7s_fp32_tensors, _TERwkv7sExperts
 from megatron.bridge.peft.rwkv7 import RWKV7SLoRA
 from megatron.bridge.training.losses import masked_next_token_loss
@@ -45,6 +46,12 @@ def _tiny_rwkv7s_config(*, two_round: bool = False) -> Rwkv7sConfig:
         deep_embed_dim=8,
         rosa_dim=16,
         architectures=["Rwkv7sForCausalLM"],
+    )
+
+
+def _native_bf16_config(hf_config: Rwkv7sConfig) -> RWKV7SModelConfig:
+    return replace(
+        RWKV7SBridge().hf_config_to_model_config(hf_config), low_precision_mode="bf16", use_te_projections=False
     )
 
 
@@ -75,7 +82,7 @@ def test_rwkv7s_native_adapter_export_after_optimizer_step(tmp_path, use_nora):
     torch.manual_seed(2026)
     config = _tiny_rwkv7s_config()
     bridge = AutoBridge.from_hf_config(config)
-    model = RWKV7SModel(bridge.get_model_config(), pg_collection=None).cuda().train()
+    model = RWKV7SModel(_native_bf16_config(config), pg_collection=None).cuda().train()
     base_state = {name: parameter.detach().clone() for name, parameter in model.hf.state_dict().items()}
     peft = RWKV7SLoRA(dim=8, alpha=16, use_nora=use_nora)
     peft(model)
@@ -133,7 +140,7 @@ def test_rwkv7s_native_adapter_export_after_optimizer_step(tmp_path, use_nora):
 def test_rwkv7s_parity_and_lora_step(two_round, use_nora, checkpoint_strategy):
     torch.manual_seed(2026)
     config = _tiny_rwkv7s_config(two_round=two_round)
-    cfg = RWKV7SBridge().hf_config_to_model_config(config)
+    cfg = _native_bf16_config(config)
     cfg.checkpoint_layers = checkpoint_strategy == "layers"
     cfg.checkpoint_tmix = checkpoint_strategy == "tmix"
     model = RWKV7SModel(cfg, pg_collection=None).cuda().train()
@@ -197,7 +204,7 @@ def test_rwkv7s_parity_and_lora_step(two_round, use_nora, checkpoint_strategy):
 def test_rwkv7s_state_passing_preserves_loss_and_gradients(checkpoint_chunks, batch_size, checkpoint_layers):
     torch.manual_seed(2026)
     config = _tiny_rwkv7s_config()
-    cfg = RWKV7SBridge().hf_config_to_model_config(config)
+    cfg = _native_bf16_config(config)
     reference = RWKV7SModel(cfg, pg_collection=None).cuda().train()
     _perturb_zero_init_weights(reference)
 
@@ -226,12 +233,11 @@ def test_rwkv7s_te_projections_t0_parity_and_backward():
     pytest.importorskip("transformer_engine.pytorch")
     torch.manual_seed(2026)
     config = _tiny_rwkv7s_config()
-    base_cfg = RWKV7SBridge().hf_config_to_model_config(config)
+    base_cfg = _native_bf16_config(config)
     reference = RWKV7SModel(base_cfg, pg_collection=None).cuda().train()
     _perturb_zero_init_weights(reference)
 
-    te_cfg = RWKV7SBridge().hf_config_to_model_config(config)
-    te_cfg.use_te_projections = True
+    te_cfg = replace(base_cfg, use_te_projections=True)
     te_model = RWKV7SModel(te_cfg, pg_collection=None).cuda().train()
     te_model.load_state_dict(reference.state_dict())
     assert not te_model.hf.model._supports_fused_projections(training=True)
@@ -291,7 +297,7 @@ def test_rwkv7s_te_low_precision_optimizer_and_hf_roundtrip(tmp_path, mode):
     torch.manual_seed(2026)
     config = _tiny_rwkv7s_config(two_round=True)
     bridge = AutoBridge.from_hf_config(config)
-    base = RWKV7SModel(bridge.get_model_config(), pg_collection=None).cuda()
+    base = RWKV7SModel(_native_bf16_config(config), pg_collection=None).cuda()
     _perturb_zero_init_weights(base, loop_gate_value=0.125)
     with torch.no_grad():
         for layer in base.hf.model.layers:
@@ -299,8 +305,10 @@ def test_rwkv7s_te_low_precision_optimizer_and_hf_roundtrip(tmp_path, mode):
             layer.mlp.gate.e_score_correction_bias.copy_(torch.tensor([2, 2, 0, 0], device="cuda"))
 
     cfg = bridge.get_model_config()
-    cfg.low_precision_mode = mode
-    cfg.low_precision_edge_layers = 1
+    if mode == "fp8":
+        cfg.low_precision_mode = mode
+    assert cfg.low_precision_mode == mode
+    assert cfg.use_te_projections and cfg.low_precision_edge_layers == 1
     cfg.checkpoint_layers = True
     model = RWKV7SModel(cfg, pg_collection=None).cuda().train()
     model.hf.load_state_dict(base.hf.state_dict())
@@ -377,7 +385,7 @@ def test_rwkv7s_router_bias_update_and_hf_roundtrip(tmp_path):
     torch.manual_seed(2026)
     config = _tiny_rwkv7s_config(two_round=True)
     bridge = AutoBridge.from_hf_config(config)
-    cfg = bridge.get_model_config()
+    cfg = _native_bf16_config(config)
     cfg.router_bias_update_rate = 1e-2
     model = RWKV7SModel(cfg, pg_collection=None).cuda().train()
     _perturb_zero_init_weights(model, loop_gate_value=0.125)
