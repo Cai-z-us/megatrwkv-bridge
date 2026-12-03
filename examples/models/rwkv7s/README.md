@@ -12,7 +12,7 @@ Use this project's uv-managed environment and pinned Megatron-LM submodule.
 RWKV-7S training uses
 [FlashRWKV2 0.2.0a8](https://github.com/rwkv-rs/FlashRWKV2/commit/0899e90723dcfd60d7f6a1fd5168edce9aebd042)
 and
-[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/aa80d0022db03bcfa4962386ae7145961ab74106).
+[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/866f112cbadb93c8571bdbe45a977981431d590a).
 Use a CUDA PyTorch build in the range `>=2.11,<2.15` with the corresponding
 [tokenizers-rwkv](https://github.com/rwkv-rs/tokenizers-rwkv) implementation
 installed:
@@ -20,7 +20,7 @@ installed:
 ```bash
 timeout 300s uv --no-config pip install --python .venv/bin/python \
   'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@0899e90723dcfd60d7f6a1fd5168edce9aebd042' \
-  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@aa80d0022db03bcfa4962386ae7145961ab74106'
+  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@866f112cbadb93c8571bdbe45a977981431d590a'
 ```
 
 Run the examples with `uv run --no-sync` to retain the installed RWKV runtime.
