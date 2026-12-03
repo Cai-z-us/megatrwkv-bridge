@@ -84,6 +84,13 @@ def main() -> None:
     parser.add_argument("--freeze-inactive-modules", action=argparse.BooleanOptionalAction)
     parser.add_argument("--router-bias-update-rate", type=float)
     parser.add_argument("--use-te-projections", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--low-precision-mode", choices=["bf16", "fp8", "nvfp4_mixed"], default="bf16")
+    parser.add_argument(
+        "--low-precision-edge-layers",
+        type=int,
+        default=0,
+        help="Keep this many layers at each end in FP8 in nvfp4_mixed mode",
+    )
     parser.add_argument("--overlap-grad-reduce", action=argparse.BooleanOptionalAction)
     parser.add_argument("--distributed-optimizer", action=argparse.BooleanOptionalAction)
     args = parser.parse_args()
@@ -102,6 +109,8 @@ def main() -> None:
         parser.error("chunk sizes must be nonnegative")
     if args.router_bias_update_rate is not None and args.router_bias_update_rate < 0:
         parser.error("--router-bias-update-rate must be nonnegative")
+    if args.use_te_projections is False and args.low_precision_mode != "bf16":
+        parser.error("--no-use-te-projections cannot be combined with low-precision modes")
 
     hf_config = Rwkv7sConfig.from_json_file(args.config)
     if args.seq_length is not None:
@@ -127,6 +136,8 @@ def main() -> None:
                 use_megatron_fsdp=args.megatron_fsdp,
                 router_bias_update_rate=args.router_bias_update_rate,
                 use_te_projections=bool(args.use_te_projections),
+                low_precision_mode=args.low_precision_mode,
+                low_precision_edge_layers=args.low_precision_edge_layers,
             )
         else:
             cfg = rwkv7s_pretrain_config(
@@ -136,6 +147,8 @@ def main() -> None:
                 use_megatron_fsdp=bool(args.megatron_fsdp),
                 router_bias_update_rate=0.0 if args.router_bias_update_rate is None else args.router_bias_update_rate,
                 use_te_projections=bool(args.use_te_projections),
+                low_precision_mode=args.low_precision_mode,
+                low_precision_edge_layers=args.low_precision_edge_layers,
             )
     except ValueError as error:
         parser.error(str(error))

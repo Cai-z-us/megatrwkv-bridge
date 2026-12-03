@@ -7,6 +7,7 @@ import json
 import runpy
 import sys
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -330,6 +331,28 @@ def test_sso_param_partition_covers_every_parameter(hf_config):
     assert sso_names == expected_sso
 
 
+@pytest.mark.parametrize("projection", ["up_proj", "down_proj"])
+def test_sso_te_expert_weights(projection):
+    prefix = f"hf.model.layers.12.mlp.experts.{projection}"
+    assert rwkv7s_sso_param_group(f"{prefix}.weight0") == "sso"
+    assert rwkv7s_sso_param_group(f"{prefix}.weight129") == "sso"
+    assert rwkv7s_sso_param_group(f"{prefix}._extra_state") == "adamw"
+    assert rwkv7s_sso_param_group("hf.model.layers.12.mlp.gate.weight") == "adamw"
+
+
+def test_low_precision_config_validation(hf_config):
+    cfg = RWKV7SBridge().hf_config_to_model_config(hf_config)
+    assert cfg.low_precision_mode == "bf16"
+    assert not cfg.use_te_projections
+    with pytest.raises(ValueError, match="low_precision_mode"):
+        replace(cfg, low_precision_mode="fp4")
+    with pytest.raises(ValueError, match="low_precision_edge_layers"):
+        replace(cfg, low_precision_edge_layers=-1)
+    cfg.low_precision_mode = "invalid"
+    with pytest.raises(ValueError, match="low_precision_mode"):
+        RWKV7SModel(cfg, pg_collection=None)
+
+
 def test_router_bias_update_math(hf_config):
     cfg = RWKV7SBridge().hf_config_to_model_config(hf_config)
     cfg.router_bias_update_rate = 0.01
@@ -379,7 +402,7 @@ def test_training_entry_profiles_and_callbacks(hf_config, tmp_path, monkeypatch,
     if mode != "scratch":
         argv.extend(["--base", "initial-checkpoint"])
     if mode == "full":
-        argv.append("--full-parameter")
+        argv.extend(["--full-parameter", "--low-precision-mode", "nvfp4_mixed", "--low-precision-edge-layers", "1"])
     if mode in {"lora", "nora"}:
         argv.extend(["--lora-rank", "8"])
     if mode == "nora":
@@ -404,6 +427,9 @@ def test_training_entry_profiles_and_callbacks(hf_config, tmp_path, monkeypatch,
     if export:
         assert any(getattr(cb, "output", None) == tmp_path / "hf-export" for cb in callbacks)
     assert cfg.model.bf16 and cfg.model.resolved_hf_config()["wkv_mode"] == "fp32io16"
+    if mode == "full":
+        assert cfg.model.low_precision_mode == "nvfp4_mixed"
+        assert cfg.model.use_te_projections and cfg.model.low_precision_edge_layers == 1
     if mode in {"lora", "nora"}:
         assert isinstance(cfg.peft, RWKV7SLoRA)
         assert cfg.peft.dim == cfg.peft.alpha == 8
@@ -428,3 +454,14 @@ def test_recipe_fsdp_and_te_projection_contracts(hf_config):
             peft=RWKV7SLoRA(dim=8, alpha=8),
             use_te_projections=True,
         )
+
+
+@pytest.mark.parametrize("mode", ["fp8", "nvfp4_mixed"])
+def test_recipe_low_precision_wiring(hf_config, mode):
+    for recipe, config in ((rwkv7s_pretrain_config, hf_config), (rwkv7s_8gpu_pro6000_config, _y224_config())):
+        cfg = recipe(config, low_precision_mode=mode, low_precision_edge_layers=1)
+        assert cfg.model.low_precision_mode == mode
+        assert cfg.model.use_te_projections and cfg.model.low_precision_edge_layers == 1
+        assert RWKV7SModelConfig.from_dict(cfg.model.as_dict()).low_precision_mode == mode
+        with pytest.raises(ValueError, match="PEFT"):
+            recipe(config, low_precision_mode=mode, peft=RWKV7SLoRA(dim=8, alpha=8))
