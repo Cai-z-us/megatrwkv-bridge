@@ -12,12 +12,12 @@ which requires PyTorch `>=2.11,<2.15` and TileLang `0.1.15`. With a compatible
 CUDA PyTorch build and the corresponding
 [tokenizers-rwkv](https://github.com/rwkv-rs/tokenizers-rwkv) implementation
 already installed, install FlashRWKV2 and
-[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/aa80d0022db03bcfa4962386ae7145961ab74106):
+[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/866f112cbadb93c8571bdbe45a977981431d590a):
 
 ```bash
 timeout 300s uv --no-config pip install --python .venv/bin/python \
   'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@0899e90723dcfd60d7f6a1fd5168edce9aebd042' \
-  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@aa80d0022db03bcfa4962386ae7145961ab74106'
+  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@866f112cbadb93c8571bdbe45a977981431d590a'
 ```
 
 `--no-config` lets the RWKV runtime resolve its TileLang version independently
