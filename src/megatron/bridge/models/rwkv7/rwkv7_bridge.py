@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 import torch
-from megatron.core.distributed.fsdp.mcore_fsdp_adapter import MegatronFSDP
+from megatron.core.distributed.fsdp.src.megatron_fsdp.megatron_fsdp import MegatronFSDP
 from megatron.core.utils import unwrap_model
 from transformers import PretrainedConfig
 

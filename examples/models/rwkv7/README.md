@@ -7,16 +7,17 @@ PEFT and distributed checkpoint interfaces.
 ## Runtime
 
 Use this project's uv-managed environment and pinned Megatron-LM submodule.
-RWKV7 training uses [FlashRWKV2 0.2.0a5](https://github.com/rwkv-rs/FlashRWKV2/commit/99a47dc8c3d35191c0d7ccad664d4d223a8aa409),
+RWKV7 training uses [FlashRWKV2 0.2.0a7](https://github.com/rwkv-rs/FlashRWKV2/commit/5afecf93126497cf21912ec5696a985c08f842ab),
 which requires PyTorch `>=2.11,<2.15` and TileLang `0.1.15`. With a compatible
 CUDA PyTorch build and the corresponding
 [tokenizers-rwkv](https://github.com/rwkv-rs/tokenizers-rwkv) implementation
-already installed, install the matching FlashRWKV2 revision and Transformers fork:
+already installed, install FlashRWKV2 and
+[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/aa80d0022db03bcfa4962386ae7145961ab74106):
 
 ```bash
 timeout 300s uv --no-config pip install --python .venv/bin/python \
-  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@99a47dc8c3d35191c0d7ccad664d4d223a8aa409' \
-  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@735b7874e128778bae95cbf7f7698bcedafcdc0b'
+  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@5afecf93126497cf21912ec5696a985c08f842ab' \
+  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@aa80d0022db03bcfa4962386ae7145961ab74106'
 ```
 
 `--no-config` lets the RWKV runtime resolve its TileLang version independently

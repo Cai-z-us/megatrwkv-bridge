@@ -28,7 +28,7 @@ class _RWKV7ReplicaBase(MegatronModule):
         self.detach_infctx_state = model_config.detach_infctx_state
         self.checkpoint_infctx = model_config.checkpoint_infctx
         if model_config.checkpoint_layers:
-            self.hf.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            self.hf.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
         if model_config.checkpoint_tmix:
             for layer in self.hf.model.layers:
                 layer.linear_attn.forward = partial(checkpoint, layer.linear_attn.forward, use_reentrant=False)
