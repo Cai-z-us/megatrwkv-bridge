@@ -26,11 +26,11 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     """Freeze parameters that receive no gradient under the configured loss mode."""
     router_bias_update_rate: float = 0.0
     """Aux-loss-free sigmoid router bias update step size; zero disables updates."""
-    use_te_projections: bool = False
+    use_te_projections: bool = True
     """Use Transformer Engine for TimeMix r/k/v/o and shared and routed expert projections."""
-    low_precision_mode: RWKV7SLowPrecisionMode = "bf16"
+    low_precision_mode: RWKV7SLowPrecisionMode = "nvfp4_mixed"
     """Compute precision for TE projections; weights are stored in BF16."""
-    low_precision_edge_layers: int = 0
+    low_precision_edge_layers: int = 1
     """Keep this many layers at each end in FP8 in nvfp4_mixed mode."""
 
     def __post_init__(self) -> None:

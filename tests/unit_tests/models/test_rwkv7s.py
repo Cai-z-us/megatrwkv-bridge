@@ -28,6 +28,7 @@ from megatron.bridge.peft.rwkv7 import RWKV7SLoRA
 from megatron.bridge.recipes.rwkv7s import (
     RWKV7SRouterBiasCallback,
     rwkv7s_8gpu_pro6000_config,
+    rwkv7s_peft_config,
     rwkv7s_pretrain_config,
     rwkv7s_sso_param_group,
 )
@@ -71,6 +72,12 @@ def _y224_config(*, context_length: int = 4096) -> Rwkv7sConfig:
         routed_scaling_factor=4.0,
         deep_embed_dim=16,
         rosa_dim=128,
+    )
+
+
+def _native_bf16_config(hf_config: Rwkv7sConfig) -> RWKV7SModelConfig:
+    return replace(
+        RWKV7SBridge().hf_config_to_model_config(hf_config), low_precision_mode="bf16", use_te_projections=False
     )
 
 
@@ -127,7 +134,7 @@ def test_weight_mapping_covers_every_hf_parameter_and_buffer(hf_config):
 @pytest.mark.parametrize("tie_embeddings", [False, True])
 def test_strict_fp32_and_tied_weights_under_float16_module(hf_config, perform_init, tie_embeddings):
     cfg_src = Rwkv7sConfig(**{**hf_config.to_dict(), "tie_word_embeddings": tie_embeddings})
-    cfg = RWKV7SBridge().hf_config_to_model_config(cfg_src)
+    cfg = _native_bf16_config(cfg_src)
     cfg.perform_initialization = perform_init
     cfg.use_cpu_initialization = True
     ctx = (
@@ -152,7 +159,7 @@ def test_strict_fp32_and_tied_weights_under_float16_module(hf_config, perform_in
 
 
 def test_inactive_module_freezing(hf_config):
-    single = RWKV7SModel(RWKV7SBridge().hf_config_to_model_config(hf_config), Mock())
+    single = RWKV7SModel(_native_bf16_config(hf_config), Mock())
     assert not single.hf.model.loop_gate.requires_grad
     assert all(not p.requires_grad for p in single.hf.autodeco.parameters())
     assert single.hf.model.layers[0].mlp.gate.weight.requires_grad
@@ -165,19 +172,19 @@ def test_inactive_module_freezing(hf_config):
             "loop_layer_index_end": 3,
         }
     )
-    two_round = RWKV7SModel(RWKV7SBridge().hf_config_to_model_config(two_round_cfg), Mock())
+    two_round = RWKV7SModel(_native_bf16_config(two_round_cfg), Mock())
     assert two_round.hf.model.loop_gate.requires_grad
     assert all(not p.requires_grad for p in two_round.hf.autodeco.parameters())
 
     autodeco_cfg = Rwkv7sConfig(**{**hf_config.to_dict(), "train_autodeco": True})
-    autodeco_model = RWKV7SModel(RWKV7SBridge().hf_config_to_model_config(autodeco_cfg), Mock())
+    autodeco_model = RWKV7SModel(_native_bf16_config(autodeco_cfg), Mock())
     trainable = {name for name, param in autodeco_model.hf.named_parameters() if param.requires_grad}
     assert trainable and all(name.startswith("autodeco.") for name in trainable)
 
 
 @pytest.mark.parametrize("chunk_size", [0, 3])
 def test_labels_are_not_shifted_twice(hf_config, chunk_size):
-    cfg = RWKV7SBridge().hf_config_to_model_config(hf_config)
+    cfg = _native_bf16_config(hf_config)
     cfg.head_chunk_size = chunk_size
     model = RWKV7SModel(cfg, Mock())
     tokens = torch.randint(hf_config.vocab_size, (2, 8))
@@ -210,7 +217,7 @@ def test_labels_are_not_shifted_twice(hf_config, chunk_size):
 def test_lora_fused_spec_and_merge(hf_config, use_nora):
     from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec
 
-    cfg = RWKV7SBridge().hf_config_to_model_config(hf_config)
+    cfg = _native_bf16_config(hf_config)
     model = RWKV7SModel(cfg, Mock())
     peft = RWKV7SLoRA(dim=4, alpha=8, use_nora=use_nora)
     peft(model)
@@ -243,7 +250,7 @@ def test_native_adapter_export(hf_config, tmp_path, use_nora):
     from safetensors.torch import load_file
 
     bridge = AutoBridge.from_hf_config(hf_config)
-    model = RWKV7SModel(bridge.get_model_config(), Mock())
+    model = RWKV7SModel(_native_bf16_config(hf_config), Mock())
     peft = RWKV7SLoRA(dim=4, alpha=8, use_nora=use_nora)
     peft(model)
     with torch.no_grad():
@@ -275,7 +282,7 @@ def test_native_merged_export_includes_buffers_and_fp32(hf_config, use_nora):
     from megatron.bridge.training.model_load_save import temporary_distributed_context
 
     bridge = AutoBridge.from_hf_config(hf_config)
-    model = RWKV7SModel(bridge.get_model_config(), pg_collection=None)
+    model = RWKV7SModel(_native_bf16_config(hf_config), pg_collection=None)
     with torch.no_grad():
         model.hf.model.layers[0].mlp.gate.e_score_correction_bias.copy_(torch.tensor([0.1, -0.2, 0.3, -0.4]))
     expected = {
@@ -307,7 +314,7 @@ def test_native_merged_export_includes_buffers_and_fp32(hf_config, use_nora):
 
 
 def test_sso_param_partition_covers_every_parameter(hf_config):
-    model = RWKV7SModel(RWKV7SBridge().hf_config_to_model_config(hf_config), Mock())
+    model = RWKV7SModel(_native_bf16_config(hf_config), Mock())
     sso_names = {n for n, _ in model.named_parameters() if rwkv7s_sso_param_group(n) == "sso"}
     adamw_names = {n for n, _ in model.named_parameters() if rwkv7s_sso_param_group(n) == "adamw"}
     assert sso_names | adamw_names == {n for n, _ in model.named_parameters()}
@@ -342,8 +349,14 @@ def test_sso_te_expert_weights(projection):
 
 def test_low_precision_config_validation(hf_config):
     cfg = RWKV7SBridge().hf_config_to_model_config(hf_config)
-    assert cfg.low_precision_mode == "bf16"
-    assert not cfg.use_te_projections
+    assert cfg.low_precision_mode == "nvfp4_mixed"
+    assert cfg.use_te_projections and cfg.low_precision_edge_layers == 1
+    bf16_cfg = RWKV7SModelConfig(
+        hf_config=cfg.hf_config, transformer=cfg.transformer, vocab_size=cfg.vocab_size, low_precision_mode="bf16"
+    )
+    assert bf16_cfg.low_precision_mode == "bf16" and bf16_cfg.use_te_projections
+    assert not replace(bf16_cfg, use_te_projections=False).use_te_projections
+    assert replace(cfg, use_te_projections=False).use_te_projections
     with pytest.raises(ValueError, match="low_precision_mode"):
         replace(cfg, low_precision_mode="fp4")
     with pytest.raises(ValueError, match="low_precision_edge_layers"):
@@ -354,7 +367,7 @@ def test_low_precision_config_validation(hf_config):
 
 
 def test_router_bias_update_math(hf_config):
-    cfg = RWKV7SBridge().hf_config_to_model_config(hf_config)
+    cfg = _native_bf16_config(hf_config)
     cfg.router_bias_update_rate = 0.01
     model = RWKV7SModel(cfg, Mock()).train()
     gate0 = model.hf.model.layers[0].mlp.gate
@@ -402,10 +415,11 @@ def test_training_entry_profiles_and_callbacks(hf_config, tmp_path, monkeypatch,
     if mode != "scratch":
         argv.extend(["--base", "initial-checkpoint"])
     if mode == "full":
-        argv.extend(["--full-parameter", "--low-precision-mode", "nvfp4_mixed", "--low-precision-edge-layers", "1"])
-    if mode in {"lora", "nora"}:
-        argv.extend(["--lora-rank", "8"])
+        argv.append("--full-parameter")
+    if mode == "lora":
+        argv.extend(["--lora-dim", "8"])
     if mode == "nora":
+        argv.extend(["--lora-rank", "8"])
         argv.append("--nora")
     if export:
         argv.extend(["--export-hf", str(tmp_path / "hf-export")])
@@ -427,15 +441,52 @@ def test_training_entry_profiles_and_callbacks(hf_config, tmp_path, monkeypatch,
     if export:
         assert any(getattr(cb, "output", None) == tmp_path / "hf-export" for cb in callbacks)
     assert cfg.model.bf16 and cfg.model.resolved_hf_config()["wkv_mode"] == "fp32io16"
-    if mode == "full":
-        assert cfg.model.low_precision_mode == "nvfp4_mixed"
-        assert cfg.model.use_te_projections and cfg.model.low_precision_edge_layers == 1
     if mode in {"lora", "nora"}:
+        assert cfg.model.low_precision_mode == "bf16"
+        assert not cfg.model.use_te_projections and cfg.model.low_precision_edge_layers == 0
         assert isinstance(cfg.peft, RWKV7SLoRA)
         assert cfg.peft.dim == cfg.peft.alpha == 8
         assert cfg.peft.use_nora == (mode == "nora")
     else:
+        assert cfg.model.low_precision_mode == "nvfp4_mixed"
+        assert cfg.model.use_te_projections and cfg.model.low_precision_edge_layers == 1
         assert cfg.peft is None
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_mode", "expected_te", "error"),
+    [
+        ([], "nvfp4_mixed", True, None),
+        (["--no-use-te-projections"], "bf16", False, None),
+        (["--low-precision-mode", "bf16"], "bf16", False, None),
+        (["--low-precision-mode", "bf16", "--use-te-projections"], "bf16", True, None),
+        (["--no-use-te-projections", "--low-precision-mode", "fp8"], None, None, "--no-use-te-projections"),
+        (["--no-use-te-projections", "--low-precision-mode", "nvfp4_mixed"], None, None, "--no-use-te-projections"),
+        (["--base", "checkpoint", "--use-te-projections"], None, None, "PEFT"),
+        (["--base", "checkpoint", "--low-precision-mode", "fp8"], None, None, "PEFT"),
+    ],
+)
+def test_training_entry_precision(
+    hf_config, tmp_path, monkeypatch, capsys, options, expected_mode, expected_te, error
+):
+    entry = Path(__file__).resolve().parents[3] / "examples/models/rwkv7s/train.py"
+    config = tmp_path / "config.json"
+    hf_config.to_json_file(config)
+    argv = [str(entry), "--config", str(config), "--output", str(tmp_path), "--mock", "--profile", "generic"]
+    monkeypatch.setattr(sys, "argv", argv + options)
+    with patch("megatron.bridge.training.pretrain.pretrain") as pretrain:
+        if error is None:
+            runpy.run_path(str(entry), run_name="__main__")
+            model = pretrain.call_args.args[0].model
+            assert model.low_precision_mode == expected_mode
+            assert model.use_te_projections is expected_te
+            assert model.low_precision_edge_layers == (1 if expected_mode == "nvfp4_mixed" else 0)
+        else:
+            with pytest.raises(SystemExit) as exit_info:
+                runpy.run_path(str(entry), run_name="__main__")
+            assert exit_info.value.code == 2
+            assert error in capsys.readouterr().err
+            pretrain.assert_not_called()
 
 
 def test_recipe_fsdp_and_te_projection_contracts(hf_config):
@@ -444,7 +495,7 @@ def test_recipe_fsdp_and_te_projection_contracts(hf_config):
     assert fsdp_cfg.optimizer.use_distributed_optimizer and fsdp_cfg.ddp.use_distributed_optimizer
 
     y224 = _y224_config()
-    cfg = rwkv7s_8gpu_pro6000_config(y224, pretrained_checkpoint="y224-ckpt", use_te_projections=True)
+    cfg = rwkv7s_8gpu_pro6000_config(y224, pretrained_checkpoint="y224-ckpt")
     assert cfg.dist.use_megatron_fsdp and cfg.model.use_te_projections
     assert cfg.model.router_bias_update_rate == pytest.approx(1e-3)
     with pytest.raises(ValueError, match="use_te_projections"):
@@ -456,6 +507,34 @@ def test_recipe_fsdp_and_te_projection_contracts(hf_config):
         )
 
 
+def test_recipe_precision_defaults(hf_config):
+    adapter = RWKV7SLoRA(dim=8, alpha=8)
+    for recipe, config in ((rwkv7s_pretrain_config, hf_config), (rwkv7s_8gpu_pro6000_config, _y224_config())):
+        model = recipe(config).model
+        assert model.low_precision_mode == "nvfp4_mixed"
+        assert model.use_te_projections and model.low_precision_edge_layers == 1
+
+        model = recipe(config, low_precision_mode="bf16").model
+        assert model.low_precision_mode == "bf16" and not model.use_te_projections
+        assert model.low_precision_edge_layers == 0
+        no_te = recipe(config, use_te_projections=False).model
+        assert no_te.low_precision_mode == "bf16" and not no_te.use_te_projections
+        assert no_te.low_precision_edge_layers == 0
+        assert recipe(config, low_precision_mode="bf16", use_te_projections=True).model.use_te_projections
+
+        peft_cfg = recipe(config, peft=adapter)
+        assert peft_cfg.peft is adapter
+        assert peft_cfg.model.low_precision_mode == "bf16"
+        assert not peft_cfg.model.use_te_projections and peft_cfg.model.low_precision_edge_layers == 0
+
+    peft_cfg = rwkv7s_peft_config(hf_config, pretrained_checkpoint="checkpoint", dim=8, alpha=8)
+    assert isinstance(peft_cfg.peft, RWKV7SLoRA)
+    assert peft_cfg.model.low_precision_mode == "bf16"
+    assert not peft_cfg.model.use_te_projections and peft_cfg.model.low_precision_edge_layers == 0
+    with pytest.raises(ValueError, match="PEFT"):
+        rwkv7s_peft_config(hf_config, pretrained_checkpoint="checkpoint", dim=8, alpha=8, use_te_projections=True)
+
+
 @pytest.mark.parametrize("mode", ["fp8", "nvfp4_mixed"])
 def test_recipe_low_precision_wiring(hf_config, mode):
     for recipe, config in ((rwkv7s_pretrain_config, hf_config), (rwkv7s_8gpu_pro6000_config, _y224_config())):
@@ -463,5 +542,7 @@ def test_recipe_low_precision_wiring(hf_config, mode):
         assert cfg.model.low_precision_mode == mode
         assert cfg.model.use_te_projections and cfg.model.low_precision_edge_layers == 1
         assert RWKV7SModelConfig.from_dict(cfg.model.as_dict()).low_precision_mode == mode
+        with pytest.raises(ValueError, match="use_te_projections"):
+            recipe(config, low_precision_mode=mode, use_te_projections=False)
         with pytest.raises(ValueError, match="PEFT"):
             recipe(config, low_precision_mode=mode, peft=RWKV7SLoRA(dim=8, alpha=8))

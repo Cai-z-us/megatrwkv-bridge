@@ -33,11 +33,14 @@ The HF config must specify `model_type="rwkv7s"` and
 - `model.loop_gate`, `model.layers.*.mlp.gate.weight`, and persistent buffer
   `model.layers.*.mlp.gate.e_score_correction_bias` are explicitly marked with
   `mark_keep_in_fp32` so they stay in FP32 even under `Float16Module`.
-- Pass `--use-te-projections` for full-parameter TransformerEngine
-  FP8/MXFP8/NVFP4 QAT on TimeMix `r_proj/k_proj/v_proj/o_proj` and
-  `shared_experts.{up_proj,down_proj}`; `Rwkv7sAttention` automatically routes
-  through FlashRWKV2's fused T0 kernel `pretrain_tmix_wkv_prepare_from_kv_bf16`
-  and decoupled `pretrain_tmix_readout_bf16(..., output_weight=None)`.
+- Full-parameter training defaults to Transformer Engine `nvfp4_mixed`.
+  Routed expert up projections use NVFP4 in interior layers and FP8 in the
+  first and last layers. TimeMix projections, shared expert projections,
+  and routed expert down projections use FP8 throughout.
+- LoRA and NoRA default to BF16 with native projections. For full-parameter
+  training with native BF16 projections, pass `--low-precision-mode bf16`
+  or `--no-use-te-projections`. To use Transformer Engine with BF16 compute,
+  pass `--low-precision-mode bf16 --use-te-projections`.
 
 ## Smoke test and training
 
@@ -47,7 +50,7 @@ Single-GPU smoke test:
 timeout 600s uv run --no-sync python -m torch.distributed.run --nproc_per_node=1 \
   examples/models/rwkv7s/train.py --profile generic \
   --config examples/models/rwkv7s/tiny-config.json \
-  --mock --output runs/rwkv7s-smoke --steps 10
+  --low-precision-mode bf16 --mock --output runs/rwkv7s-smoke --steps 10
 ```
 
 Continued pretraining from a converted RWKV-7S checkpoint (e.g. `y224`,
@@ -86,6 +89,8 @@ from megatron.bridge import AutoBridge
 
 bridge = AutoBridge.from_hf_pretrained("HF_CHECKPOINT_DIRECTORY")
 config = bridge.get_model_config()
+config.low_precision_mode = "bf16"
+config.use_te_projections = False
 config.perform_initialization = False
 models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
 bridge.save_hf_pretrained(models, "HF_EXPORT_DIRECTORY")
