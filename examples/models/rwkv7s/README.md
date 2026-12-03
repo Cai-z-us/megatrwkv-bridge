@@ -10,15 +10,17 @@ operators (including `pretrain_tmix_wkv_prepare_from_kv_bf16`,
 
 Use this project's uv-managed environment and pinned Megatron-LM submodule.
 RWKV-7S training uses
-[FlashRWKV2 0.2.0a5](https://github.com/rwkv-rs/FlashRWKV2/commit/99a47dc8c3d35191c0d7ccad664d4d223a8aa409)
-(`main` with RWKV-7S P0/P1/T0/T1 operators) and the matching
-[transformers-rwkv](https://github.com/rwkv-rs/transformers-rwkv/tree/feat/rwkv7s)
-`feat/rwkv7s` branch:
+[FlashRWKV2 0.2.0a7](https://github.com/rwkv-rs/FlashRWKV2/commit/5afecf93126497cf21912ec5696a985c08f842ab)
+and
+[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/aa80d0022db03bcfa4962386ae7145961ab74106).
+Use a CUDA PyTorch build in the range `>=2.11,<2.15` with the corresponding
+[tokenizers-rwkv](https://github.com/rwkv-rs/tokenizers-rwkv) implementation
+installed:
 
 ```bash
 timeout 300s uv --no-config pip install --python .venv/bin/python \
-  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@99a47dc8c3d35191c0d7ccad664d4d223a8aa409' \
-  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@735b7874e128778bae95cbf7f7698bcedafcdc0b'
+  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@5afecf93126497cf21912ec5696a985c08f842ab' \
+  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@aa80d0022db03bcfa4962386ae7145961ab74106'
 ```
 
 Run the examples with `uv run --no-sync` to retain the installed RWKV runtime.
@@ -75,7 +77,7 @@ parameters according to the `dense2sparse-rwkv` SSO contract:
 - **AdamW**: `embed_tokens`, `lm_head`, `s_emb`, `rosa_emb`, TimeMix low-rank
   controls (`w1/w2`, `a1/a2`, `v1/v2`, `g1/g2`), norms, token shifts, 1D
   controls, FP32 `mlp.gate.weight` and `loop_gate`, `s2`, `s0`, `rosa_proj`,
-  `autodeco.*`, and `mtp.*`.
+  `autodeco.*`, and LoRA adapters.
 
 ## Direct HF conversion
 

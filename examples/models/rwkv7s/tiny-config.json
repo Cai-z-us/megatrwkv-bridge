@@ -17,8 +17,6 @@
   "norm_topk_prob": true,
   "deep_embed_dim": 8,
   "rosa_dim": 16,
-  "mtp_depth": 2,
-  "mtp_loss_scaling_factor": 0.0,
   "tie_word_embeddings": false,
   "wkv_mode": "fp32io16"
 }
