@@ -14,11 +14,12 @@ pytest.importorskip("transformers.models.rwkv7s", reason="Requires transformers-
 
 from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
 from transformers import Rwkv7sConfig, Rwkv7sForCausalLM
+from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.conversion.utils import persistent_buffers
 from megatron.bridge.models.rwkv7s import RWKV7SBridge, RWKV7SModel
-from megatron.bridge.models.rwkv7s.modeling_rwkv7s import _mark_rwkv7s_fp32_tensors
+from megatron.bridge.models.rwkv7s.modeling_rwkv7s import _mark_rwkv7s_fp32_tensors, _TERwkv7sExperts
 from megatron.bridge.peft.rwkv7 import RWKV7SLoRA
 from megatron.bridge.training.losses import masked_next_token_loss
 
@@ -232,9 +233,7 @@ def test_rwkv7s_te_projections_t0_parity_and_backward():
     te_cfg = RWKV7SBridge().hf_config_to_model_config(config)
     te_cfg.use_te_projections = True
     te_model = RWKV7SModel(te_cfg, pg_collection=None).cuda().train()
-    missing, unexpected = te_model.load_state_dict(reference.state_dict(), strict=False)
-    assert not unexpected
-    assert all(name.endswith("_extra_state") for name in missing)
+    te_model.load_state_dict(reference.state_dict())
     assert not te_model.hf.model._supports_fused_projections(training=True)
 
     tokens = torch.randint(config.vocab_size, (2, 32), device="cuda")
@@ -245,6 +244,131 @@ def test_rwkv7s_te_projections_t0_parity_and_backward():
     ref_loss.mean().backward()
     te_loss.mean().backward()
     _assert_gradients_match(reference, te_model, rel_tol=0.02, min_cosine=0.999)
+
+
+def test_rwkv7s_te_experts_bf16_sparse_routing():
+    pytest.importorskip("transformer_engine.pytorch")
+    torch.manual_seed(2026)
+    reference = Rwkv7sExperts(_tiny_rwkv7s_config()).cuda().bfloat16()
+    with torch.no_grad():
+        for weight in reference.parameters():
+            weight.normal_(std=0.06)
+    experts = _TERwkv7sExperts(reference, up_precision="bf16", down_precision="bf16", copy_weights=True)
+    # Only experts 0 and 2 are used, with different and unaligned row counts.
+    indices = torch.tensor([[0, 2], [0, 2], [2, 0], [2, 0], [2, 4]], device="cuda")
+    hidden = torch.randn(5, reference.hidden_dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.rand(5, 2, device="cuda", requires_grad=True)
+    te_hidden = hidden.detach().clone().requires_grad_()
+    te_weights = weights.detach().clone().requires_grad_()
+    expected = reference(hidden, indices, weights)
+    actual = experts(te_hidden, indices, te_weights)
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.004)
+    grad_output = torch.randn_like(expected)
+    expected.backward(grad_output)
+    actual.backward(grad_output)
+    torch.testing.assert_close(te_hidden.grad, hidden.grad, rtol=0.02, atol=0.006)
+    torch.testing.assert_close(te_weights.grad, weights.grad, rtol=0.02, atol=0.006)
+    _assert_gradients_match(reference, experts, rel_tol=0.02, min_cosine=0.999)
+    for layer in (experts.up_proj, experts.down_proj):
+        assert not layer.weight1.grad.count_nonzero()
+        assert not layer.weight3.grad.count_nonzero()
+    empty_out = experts(te_hidden, torch.full_like(indices, reference.num_experts), te_weights)
+    assert not empty_out.count_nonzero()
+
+
+@pytest.mark.parametrize("mode", ["fp8", "nvfp4_mixed"])
+def test_rwkv7s_te_low_precision_optimizer_and_hf_roundtrip(tmp_path, mode):
+    te = pytest.importorskip("transformer_engine.pytorch")
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    from megatron.bridge.training.model_load_save import temporary_distributed_context
+
+    if mode == "nvfp4_mixed" and not te.is_nvfp4_available():
+        pytest.skip("Requires a GPU with TE NVFP4 support")
+    if not te.is_fp8_available():
+        pytest.skip("Requires a GPU with TE FP8 support")
+
+    torch.manual_seed(2026)
+    config = _tiny_rwkv7s_config(two_round=True)
+    bridge = AutoBridge.from_hf_config(config)
+    base = RWKV7SModel(bridge.get_model_config(), pg_collection=None).cuda()
+    _perturb_zero_init_weights(base, loop_gate_value=0.125)
+    with torch.no_grad():
+        for layer in base.hf.model.layers:
+            layer.mlp.experts.down_proj.normal_(std=0.02)
+            layer.mlp.gate.e_score_correction_bias.copy_(torch.tensor([2, 2, 0, 0], device="cuda"))
+
+    cfg = bridge.get_model_config()
+    cfg.low_precision_mode = mode
+    cfg.low_precision_edge_layers = 1
+    cfg.checkpoint_layers = True
+    model = RWKV7SModel(cfg, pg_collection=None).cuda().train()
+    model.hf.load_state_dict(base.hf.state_dict())
+    tokens = torch.randint(config.vocab_size, (1, 19), device="cuda")
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    loss = model(tokens, labels=tokens.roll(-1, dims=1)).mean()
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert not FP8GlobalStateManager.is_fp8_enabled()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    assert model.hf.model.embed_tokens.weight.grad.count_nonzero()
+    assert model.hf.model.loop_gate.dtype == torch.float32
+    for i, layer in enumerate(model.hf.model.layers):
+        experts = layer.mlp.experts
+        expect_nvfp4 = mode == "nvfp4_mixed" and 0 < i < config.num_hidden_layers - 1
+        assert experts.up_proj.fp8_meta["recipe"].nvfp4() == expect_nvfp4
+        fp8_projections = (
+            layer.linear_attn.r_proj,
+            layer.linear_attn.k_proj,
+            layer.linear_attn.v_proj,
+            layer.linear_attn.o_proj,
+            layer.mlp.shared_experts.up_proj,
+            layer.mlp.shared_experts.down_proj,
+            experts.down_proj,
+        )
+        assert all(projection.fp8 and not projection.fp8_meta["recipe"].nvfp4() for projection in fp8_projections)
+        for param in (
+            *(projection.weight for projection in fp8_projections[:-1]),
+            experts.up_proj.weight0,
+            experts.down_proj.weight0,
+            layer.mlp.gate.weight,
+        ):
+            assert param.grad.count_nonzero()
+        assert not experts.up_proj.weight2.grad.count_nonzero()
+        assert not experts.down_proj.weight2.grad.count_nonzero()
+        assert layer.mlp.gate.weight.dtype == layer.mlp.gate.e_score_correction_bias.dtype == torch.float32
+
+    optimizer.step()
+    assert not torch.equal(model.hf.model.embed_tokens.weight, base.hf.model.embed_tokens.weight)
+    assert not torch.equal(
+        model.hf.model.layers[1].mlp.experts.up_proj.weight0, base.hf.model.layers[1].mlp.experts.up_proj[0]
+    )
+
+    with temporary_distributed_context():
+        exported = dict(bridge.export_hf_weights([model], show_progress=False))
+        base_state = base.hf.state_dict()
+        assert exported.keys() == base_state.keys()
+        for i, layer in enumerate(model.hf.model.layers):
+            for name in ("up_proj", "down_proj"):
+                key = f"model.layers.{i}.mlp.experts.{name}"
+                grouped = getattr(layer.mlp.experts, name)
+                assert exported[key].shape == base_state[key].shape
+                assert torch.equal(exported[key], torch.stack(list(grouped.parameters())))
+        bridge.save_hf_pretrained([model], tmp_path, show_progress=False)
+        reloaded_hf = Rwkv7sForCausalLM.from_pretrained(tmp_path, dtype=torch.bfloat16).cuda()
+        reloaded = reloaded_hf.state_dict()
+        assert reloaded.keys() == exported.keys()
+        for key, tensor in exported.items():
+            torch.testing.assert_close(reloaded[key], tensor, rtol=0, atol=0, msg=key)
+
+        restored_bridge = AutoBridge.from_hf_pretrained(tmp_path)
+        cfg.perform_initialization = False
+        restored = RWKV7SModel(cfg, pg_collection=None).cuda()
+        restored_bridge.load_hf_weights([restored])
+        restored_export = dict(restored_bridge.export_hf_weights([restored], show_progress=False))
+        assert restored_export.keys() == exported.keys()
+        for key, tensor in exported.items():
+            torch.testing.assert_close(restored_export[key], tensor, rtol=0, atol=0, msg=key)
 
 
 def test_rwkv7s_router_bias_update_and_hf_roundtrip(tmp_path):
@@ -292,14 +416,17 @@ def test_rwkv7s_router_bias_update_and_hf_roundtrip(tmp_path):
 
 
 def _assert_gradients_match(reference, actual, *, rel_tol: float = 0.01, min_cosine: float = 0.9999):
-    for (name, param), (other_name, other) in zip(
-        reference.named_parameters(), actual.named_parameters(), strict=True
-    ):
-        assert name == other_name
-        assert (other.grad is None) == (param.grad is None), name
+    actual_params = dict(actual.named_parameters())
+    for name, param in reference.named_parameters():
+        if name in actual_params:
+            actual_grad = actual_params[name].grad
+        else:
+            projection = actual.get_submodule(name)
+            actual_grad = torch.stack([weight.grad for weight in projection.parameters()])
+        assert (actual_grad is None) == (param.grad is None), name
         if param.grad is None:
             continue
-        expected, result = param.grad.float(), other.grad.float()
+        expected, result = param.grad.float(), actual_grad.float()
         if not torch.count_nonzero(expected):
             torch.testing.assert_close(result, expected, rtol=0, atol=0, msg=name)
             continue

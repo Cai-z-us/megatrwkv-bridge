@@ -4,9 +4,12 @@
 """Builder configuration for the transformers-rwkv RWKV-7S implementation."""
 
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from megatron.bridge.models.rwkv7.rwkv7_config import RWKV7ModelConfig
+
+
+RWKV7SLowPrecisionMode = Literal["bf16", "fp8", "nvfp4_mixed"]
 
 
 @dataclass(kw_only=True)
@@ -24,7 +27,23 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     router_bias_update_rate: float = 0.0
     """Aux-loss-free sigmoid router bias update step size; zero disables updates."""
     use_te_projections: bool = False
-    """Replace TimeMix r/k/v/o and shared_experts linears with TransformerEngine Linear (uses FlashRWKV2 T0)."""
+    """Use Transformer Engine for TimeMix r/k/v/o and shared and routed expert projections."""
+    low_precision_mode: RWKV7SLowPrecisionMode = "bf16"
+    """Compute precision for TE projections; weights are stored in BF16."""
+    low_precision_edge_layers: int = 0
+    """Keep this many layers at each end in FP8 in nvfp4_mixed mode."""
+
+    def __post_init__(self) -> None:
+        self.validate_low_precision()
+
+    def validate_low_precision(self) -> None:
+        """Validate the model-specific precision settings and enable their TE projections."""
+        if self.low_precision_mode not in ("bf16", "fp8", "nvfp4_mixed"):
+            raise ValueError(f"Unsupported RWKV-7S low_precision_mode: {self.low_precision_mode!r}.")
+        if type(self.low_precision_edge_layers) is not int or self.low_precision_edge_layers < 0:
+            raise ValueError("low_precision_edge_layers must be a nonnegative integer.")
+        if self.low_precision_mode != "bf16":
+            self.use_te_projections = True
 
     def resolved_hf_config(self) -> dict[str, Any]:
         """Apply declared architecture overrides to the HF construction config."""

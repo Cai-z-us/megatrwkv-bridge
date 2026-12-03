@@ -13,6 +13,7 @@ from megatron.bridge.models.rwkv7.rwkv7_bridge import RWKV7Bridge
 from megatron.bridge.models.rwkv7s.modeling_rwkv7s import RWKV7SModel
 from megatron.bridge.models.rwkv7s.rwkv7s_config import RWKV7SModelConfig
 from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 
 
 _RWKV7S_MLP_PARAMS = (
@@ -30,6 +31,17 @@ _RWKV7S_MLP_PARAMS = (
     "rosa_emb.weight",
     "rosa_proj.weight",
 )
+
+
+class _ReplicatedExpertMapping(ReplicatedMapping):
+    """Map a TE expert matrix to one slice of the HF expert bank."""
+
+    is_grouped_export = True
+
+    def hf_to_megatron(self, hf_weights: torch.Tensor, megatron_module: torch.nn.Module) -> torch.Tensor:
+        """Load this expert's matrix from the packed HF tensor."""
+        index = extract_expert_number_from_param(self.megatron_param)
+        return super().hf_to_megatron(hf_weights[index], megatron_module)
 
 
 @MegatronModelBridge.register_bridge(source="Rwkv7sForCausalLM", target=RWKV7SModel, model_type="rwkv7s")
@@ -73,11 +85,15 @@ class RWKV7SBridge(RWKV7Bridge):
         )
 
     def mapping_registry(self) -> MegatronMappingRegistry:
-        """Map unchanged HF parameter and buffer names under the replica's ``hf`` prefix."""
+        """Map replicated parameters and pack TE routed expert matrices on export."""
         names = [*self._base_param_names(), "model.loop_gate"]
         names.extend(f"model.layers.*.mlp.{param}" for param in _RWKV7S_MLP_PARAMS)
         for head in ("autodeco.temp_fc1", "autodeco.temp_fc2", "autodeco.top_p_fc1", "autodeco.top_p_fc2"):
             names.extend(f"{head}.{param}" for param in ("weight", "bias"))
         return MegatronMappingRegistry(
-            *(ReplicatedMapping(megatron_param=f"hf.{name}", hf_param=name) for name in names)
+            *(ReplicatedMapping(megatron_param=f"hf.{name}", hf_param=name) for name in names),
+            *(
+                _ReplicatedExpertMapping(megatron_param=f"hf.{name}.weight*", hf_param=name)
+                for name in ("model.layers.*.mlp.experts.up_proj", "model.layers.*.mlp.experts.down_proj")
+            ),
         )

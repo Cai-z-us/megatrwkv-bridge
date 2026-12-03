@@ -4,6 +4,7 @@
 """RWKV-7S recipes, aux-loss-free router callback, and SSO optimizer partition."""
 
 from copy import deepcopy
+from dataclasses import replace
 from typing import Literal
 
 import torch
@@ -12,6 +13,7 @@ from transformers import PretrainedConfig
 from megatron.bridge.models.conversion.auto_bridge import AutoBridge
 from megatron.bridge.models.conversion.utils import unwrap_model
 from megatron.bridge.models.rwkv7s.modeling_rwkv7s import RWKV7SModel
+from megatron.bridge.models.rwkv7s.rwkv7s_config import RWKV7SLowPrecisionMode
 from megatron.bridge.peft.rwkv7 import RWKV7SLoRA
 from megatron.bridge.recipes.gpt.vanilla_gpt import vanilla_gpt_pretrain_config
 from megatron.bridge.training.callbacks import Callback, CallbackContext
@@ -43,6 +45,9 @@ def rwkv7s_sso_param_group(param_name: str) -> Literal["sso", "adamw"]:
       1D controls, FP32 router/loop weights, ``s2/s0/rosa_proj``, AutoDeco,
       and LoRA adapters.
     """
+    prefix, _, weight_index = param_name.rpartition(".weight")
+    if weight_index.isdecimal() and prefix.endswith((".mlp.experts.up_proj", ".mlp.experts.down_proj")):
+        return "sso"
     return "sso" if param_name.endswith(_SSO_SUFFIXES) else "adamw"
 
 
@@ -65,23 +70,29 @@ def rwkv7s_pretrain_config(
     use_megatron_fsdp: bool = False,
     router_bias_update_rate: float = 0.0,
     use_te_projections: bool = False,
+    low_precision_mode: RWKV7SLowPrecisionMode = "bf16",
+    low_precision_edge_layers: int = 0,
 ) -> ConfigContainer:
-    """Build a BF16 data-parallel pretraining config from an RWKV-7S architecture.
+    """Build a data-parallel pretraining config with BF16 weights and optional TE QAT.
 
     Configure the data source, tokenizer, output directories and training budget
     before calling ``pretrain`` or ``finetune``.
     """
-    if use_te_projections and peft is not None:
-        raise ValueError("use_te_projections is for full-parameter TE FP8/NVFP4 QAT and cannot be combined with PEFT.")
     if router_bias_update_rate < 0:
         raise ValueError("router_bias_update_rate must be nonnegative.")
 
     cfg = vanilla_gpt_pretrain_config()
     hf_config = deepcopy(hf_config)
     hf_config.architectures = ["Rwkv7sForCausalLM"]
-    cfg.model = AutoBridge.from_hf_config(hf_config).get_model_config()
-    cfg.model.router_bias_update_rate = router_bias_update_rate
-    cfg.model.use_te_projections = use_te_projections
+    cfg.model = replace(
+        AutoBridge.from_hf_config(hf_config).get_model_config(),
+        router_bias_update_rate=router_bias_update_rate,
+        use_te_projections=use_te_projections,
+        low_precision_mode=low_precision_mode,
+        low_precision_edge_layers=low_precision_edge_layers,
+    )
+    if cfg.model.use_te_projections and peft is not None:
+        raise ValueError("RWKV-7S use_te_projections and low-precision modes cannot be combined with PEFT.")
     cfg.dataset.seq_length = hf_config.context_length
     cfg.dataset.create_attention_mask = False
     cfg.tokenizer.vocab_size = hf_config.vocab_size
@@ -127,6 +138,8 @@ def rwkv7s_8gpu_pro6000_config(
     use_megatron_fsdp: bool | None = None,
     router_bias_update_rate: float | None = None,
     use_te_projections: bool = False,
+    low_precision_mode: RWKV7SLowPrecisionMode = "bf16",
+    low_precision_edge_layers: int = 0,
 ) -> ConfigContainer:
     """Build an RTX PRO 6000 Blackwell eight-GPU training recipe for RWKV-7S.
 
@@ -158,6 +171,8 @@ def rwkv7s_8gpu_pro6000_config(
         use_megatron_fsdp=fsdp,
         router_bias_update_rate=bias_rate,
         use_te_projections=use_te_projections,
+        low_precision_mode=low_precision_mode,
+        low_precision_edge_layers=low_precision_edge_layers,
     )
     cfg.train.micro_batch_size = 1
     cfg.train.global_batch_size = 8
