@@ -10,7 +10,7 @@ operators (including `pretrain_tmix_wkv_prepare_from_kv_bf16`,
 
 Use this project's uv-managed environment and pinned Megatron-LM submodule.
 RWKV-7S training uses
-[FlashRWKV2 0.2.0a7](https://github.com/rwkv-rs/FlashRWKV2/commit/5afecf93126497cf21912ec5696a985c08f842ab)
+[FlashRWKV2 0.2.0a8](https://github.com/rwkv-rs/FlashRWKV2/commit/0899e90723dcfd60d7f6a1fd5168edce9aebd042)
 and
 [transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/aa80d0022db03bcfa4962386ae7145961ab74106).
 Use a CUDA PyTorch build in the range `>=2.11,<2.15` with the corresponding
@@ -19,7 +19,7 @@ installed:
 
 ```bash
 timeout 300s uv --no-config pip install --python .venv/bin/python \
-  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@5afecf93126497cf21912ec5696a985c08f842ab' \
+  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@0899e90723dcfd60d7f6a1fd5168edce9aebd042' \
   'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@aa80d0022db03bcfa4962386ae7145961ab74106'
 ```
 
