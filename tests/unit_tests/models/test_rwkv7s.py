@@ -57,7 +57,7 @@ def hf_config():
     )
 
 
-def _y224_config(*, context_length: int = 4096) -> Rwkv7sConfig:
+def _rwkv7s_34_6b_config(*, context_length: int = 4096) -> Rwkv7sConfig:
     return Rwkv7sConfig(
         hidden_size=4096,
         num_hidden_layers=32,
@@ -405,7 +405,7 @@ def test_router_bias_update_math(hf_config):
     ],
 )
 def test_training_entry_profiles_and_callbacks(hf_config, tmp_path, monkeypatch, mode, profile, export):
-    cfg_src = _y224_config(context_length=32768) if profile == "pro6000x8" else hf_config
+    cfg_src = _rwkv7s_34_6b_config(context_length=32768) if profile == "pro6000x8" else hf_config
     entry = Path(__file__).resolve().parents[3] / "examples/models/rwkv7s/train.py"
     config = tmp_path / "config.json"
     cfg_src.to_json_file(config)
@@ -494,14 +494,14 @@ def test_recipe_fsdp_and_te_projection_contracts(hf_config):
     assert fsdp_cfg.dist.use_megatron_fsdp and fsdp_cfg.ddp.use_megatron_fsdp
     assert fsdp_cfg.optimizer.use_distributed_optimizer and fsdp_cfg.ddp.use_distributed_optimizer
 
-    y224 = _y224_config()
-    cfg = rwkv7s_8gpu_pro6000_config(y224, pretrained_checkpoint="y224-ckpt")
+    config_34_6b = _rwkv7s_34_6b_config()
+    cfg = rwkv7s_8gpu_pro6000_config(config_34_6b, pretrained_checkpoint="rwkv7s-g1m-34.6b-a3.8b")
     assert cfg.dist.use_megatron_fsdp and cfg.model.use_te_projections
     assert cfg.model.router_bias_update_rate == pytest.approx(1e-3)
     with pytest.raises(ValueError, match="use_te_projections"):
         rwkv7s_8gpu_pro6000_config(
-            y224,
-            pretrained_checkpoint="y224-ckpt",
+            config_34_6b,
+            pretrained_checkpoint="rwkv7s-g1m-34.6b-a3.8b",
             peft=RWKV7SLoRA(dim=8, alpha=8),
             use_te_projections=True,
         )
@@ -509,7 +509,7 @@ def test_recipe_fsdp_and_te_projection_contracts(hf_config):
 
 def test_recipe_precision_defaults(hf_config):
     adapter = RWKV7SLoRA(dim=8, alpha=8)
-    for recipe, config in ((rwkv7s_pretrain_config, hf_config), (rwkv7s_8gpu_pro6000_config, _y224_config())):
+    for recipe, config in ((rwkv7s_pretrain_config, hf_config), (rwkv7s_8gpu_pro6000_config, _rwkv7s_34_6b_config())):
         model = recipe(config).model
         assert model.low_precision_mode == "nvfp4_mixed"
         assert model.use_te_projections and model.low_precision_edge_layers == 1
@@ -537,7 +537,7 @@ def test_recipe_precision_defaults(hf_config):
 
 @pytest.mark.parametrize("mode", ["fp8", "nvfp4_mixed"])
 def test_recipe_low_precision_wiring(hf_config, mode):
-    for recipe, config in ((rwkv7s_pretrain_config, hf_config), (rwkv7s_8gpu_pro6000_config, _y224_config())):
+    for recipe, config in ((rwkv7s_pretrain_config, hf_config), (rwkv7s_8gpu_pro6000_config, _rwkv7s_34_6b_config())):
         cfg = recipe(config, low_precision_mode=mode, low_precision_edge_layers=1)
         assert cfg.model.low_precision_mode == mode
         assert cfg.model.use_te_projections and cfg.model.low_precision_edge_layers == 1

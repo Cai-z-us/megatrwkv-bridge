@@ -159,7 +159,7 @@ def rwkv7s_8gpu_pro6000_config(
 ) -> ConfigContainer:
     """Build an RTX PRO 6000 Blackwell eight-GPU training recipe for RWKV-7S.
 
-    Supports the 7.2B-derived sparse presets (``y224``, ``y360``, ``y28``, ``y60``)
+    Supports the 7.2B-derived sparse presets (``34.6b-a3.8b``, ``y360``, ``y28``, ``y60``)
     and two-round expanded models at 4096, 16384, 32768 and 65536 context lengths.
     Expanded banks default to Megatron FSDP ``optim_grads`` and layer checkpointing
     for full-parameter training.

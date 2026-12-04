@@ -53,7 +53,7 @@ timeout 600s uv run --no-sync python -m torch.distributed.run --nproc_per_node=1
   --low-precision-mode bf16 --mock --output runs/rwkv7s-smoke --steps 10
 ```
 
-Continued pretraining from a converted RWKV-7S checkpoint (e.g. `y224`,
+Continued pretraining from a converted RWKV-7S checkpoint (e.g. `34.6b-a3.8b`,
 34.57B A3.76B, 32 layers, 224 experts, top-4, DeepEmbed 16, ROSA 128) on
 8× RTX PRO 6000 with Megatron FSDP `optim_grads` and aux-loss-free router bias
 updates:
@@ -65,8 +65,8 @@ timeout 24h uv run --no-sync python -m torch.distributed.run --standalone --npro
   --base HF_CHECKPOINT_DIRECTORY --full-parameter \
   --data DATA_PREFIX --seq-length 4096 \
   --router-bias-update-rate 1e-3 \
-  --output runs/rwkv7s-y224 --steps 10000 \
-  --export-hf runs/rwkv7s-y224-hf
+  --output runs/rwkv7s-g1m-34.6b-a3.8b --steps 10000 \
+  --export-hf runs/rwkv7s-g1m-34.6b-a3.8b-hf
 ```
 
 ## Optimizer partition (SSO vs AdamW)
