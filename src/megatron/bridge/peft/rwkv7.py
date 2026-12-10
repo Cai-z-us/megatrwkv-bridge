@@ -13,6 +13,11 @@ from torch import nn
 
 from megatron.bridge.peft.base import PEFT
 from megatron.bridge.peft.module_matcher import ModuleMatcher
+from megatron.bridge.utils.import_utils import safe_import_from
+
+
+TELinear, HAVE_TE_LINEAR = safe_import_from("transformer_engine.pytorch", "Linear")
+TEGroupedLinear, HAVE_TE_GROUPED_LINEAR = safe_import_from("transformer_engine.pytorch", "GroupedLinear")
 
 
 def _normalize_nora_a(weight: torch.Tensor) -> torch.Tensor:
@@ -70,8 +75,17 @@ class RWKV7LoRA(PEFT, ModuleMatcher):
         """Replace selected bias-free projections with FlashRWKV2-compatible LoRA."""
         if isinstance(module, _RWKV7LoRALinear) or self.match(module, name, prefix) is None:
             return module
-        if not isinstance(module, nn.Linear) or module.bias is not None:
-            raise ValueError("RWKV7LoRA targets must be bias-free nn.Linear projections.")
+        if isinstance(module, nn.Linear):
+            has_bias = module.bias is not None
+        elif HAVE_TE_LINEAR and isinstance(module, TELinear):
+            has_bias = module.use_bias
+        elif HAVE_TE_GROUPED_LINEAR and isinstance(module, TEGroupedLinear):
+            return module  # Routed experts use the same projection names as shared experts.
+        else:
+            raise ValueError("RWKV7LoRA targets must be nn.Linear or Transformer Engine Linear projections.")
+        if has_bias:
+            raise ValueError("RWKV7LoRA targets must be bias-free projections.")
+        module.requires_grad_(False)
         result = _RWKV7LoRALinear(
             module,
             adapter_name="default",
@@ -87,8 +101,8 @@ class RWKV7LoRA(PEFT, ModuleMatcher):
 class RWKV7SLoRA(RWKV7LoRA):
     """LoRA/NoRA for RWKV-7S TimeMix and shared-expert linear projections.
 
-    Targets TimeMix ``r_proj/k_proj/v_proj/o_proj`` (fused via FlashRWKV2) and
-    ``shared_experts.{up_proj,down_proj}`` (bias-free ``nn.Linear`` layers).
+    Targets TimeMix ``r_proj/k_proj/v_proj/o_proj`` and
+    ``shared_experts.{up_proj,down_proj}`` with native or Transformer Engine base projections.
     """
 
     target_modules: list[str] = field(

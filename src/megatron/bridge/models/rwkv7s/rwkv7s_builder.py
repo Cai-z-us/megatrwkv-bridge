@@ -26,10 +26,17 @@ class RWKV7SModelBuilder(GPTModelBuilder):
             "tensor_model_parallel_size",
             "pipeline_model_parallel_size",
             "context_parallel_size",
-            "expert_model_parallel_size",
         ):
             if getattr(cfg, field) != 1:
-                raise ValueError(f"RWKV7S currently requires {field}=1; use data parallelism or Megatron FSDP.")
+                raise ValueError(f"RWKV7S requires {field}=1.")
+        # Megatron uses TP when ETP is omitted.
+        if cfg.expert_tensor_parallel_size not in (None, 1):
+            raise ValueError("RWKV7S requires expert_tensor_parallel_size=1.")
+        ep_size = cfg.expert_model_parallel_size
+        if ep_size < 1:
+            raise ValueError("RWKV7S requires expert_model_parallel_size >= 1.")
+        if ep_size > 1 and cfg.num_moe_experts % ep_size:
+            raise ValueError("RWKV7S num_moe_experts must be divisible by expert_model_parallel_size.")
         if cfg.sequence_parallel or cfg.virtual_pipeline_model_parallel_size is not None:
             raise ValueError("RWKV7S does not support sequence or virtual pipeline parallelism.")
         if cfg.cuda_graph_impl != "none" or cfg.gradient_accumulation_fusion:

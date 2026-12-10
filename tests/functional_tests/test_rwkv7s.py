@@ -4,11 +4,17 @@
 """Single-GPU RWKV-7S forward/backward parity, T0 TE projections, infctx ROSA, and roundtrip checks."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import replace
+from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 pytest.importorskip("transformers.models.rwkv7s", reason="Requires transformers-rwkv RWKV-7S")
@@ -19,9 +25,10 @@ from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.conversion.utils import persistent_buffers
-from megatron.bridge.models.rwkv7s import RWKV7SBridge, RWKV7SModel, RWKV7SModelConfig
-from megatron.bridge.models.rwkv7s.modeling_rwkv7s import _mark_rwkv7s_fp32_tensors, _TERwkv7sExperts
-from megatron.bridge.peft.rwkv7 import RWKV7SLoRA
+from megatron.bridge.models.rwkv7s import RWKV7SBridge, RWKV7SModel, RWKV7SModelBuilder, RWKV7SModelConfig
+from megatron.bridge.models.rwkv7s.modeling_rwkv7s import _mark_rwkv7s_fp32_tensors, _TERwkv7sExperts, _TERwkv7sLinear
+from megatron.bridge.peft.rwkv7 import RWKV7SLoRA, _RWKV7LoRALinear
+from megatron.bridge.recipes.rwkv7s import rwkv7s_pretrain_config
 from megatron.bridge.training.losses import masked_next_token_loss
 
 
@@ -284,15 +291,10 @@ def test_rwkv7s_te_experts_bf16_sparse_routing():
 
 @pytest.mark.parametrize("mode", ["fp8", "nvfp4_mixed"])
 def test_rwkv7s_te_low_precision_optimizer_and_hf_roundtrip(tmp_path, mode):
-    te = pytest.importorskip("transformer_engine.pytorch")
+    _require_te_precision(mode)
     from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 
     from megatron.bridge.training.model_load_save import temporary_distributed_context
-
-    if mode == "nvfp4_mixed" and not te.is_nvfp4_available():
-        pytest.skip("Requires a GPU with TE NVFP4 support")
-    if not te.is_fp8_available():
-        pytest.skip("Requires a GPU with TE FP8 support")
 
     torch.manual_seed(2026)
     config = _tiny_rwkv7s_config(two_round=True)
@@ -377,6 +379,302 @@ def test_rwkv7s_te_low_precision_optimizer_and_hf_roundtrip(tmp_path, mode):
         assert restored_export.keys() == exported.keys()
         for key, tensor in exported.items():
             torch.testing.assert_close(restored_export[key], tensor, rtol=0, atol=0, msg=key)
+
+
+@pytest.mark.parametrize("mode", ["fp8", "nvfp4_mixed"])
+@pytest.mark.parametrize("use_nora", [False, True])
+def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
+    from safetensors.torch import load_file
+
+    from megatron.bridge.training.model_load_save import temporary_distributed_context
+
+    _require_te_precision(mode)
+    torch.manual_seed(2026)
+    hf_config = _tiny_rwkv7s_config(two_round=True)
+    bridge = AutoBridge.from_hf_config(hf_config)
+    cfg = replace(bridge.get_model_config(), low_precision_mode=mode, checkpoint_layers=True)
+    model = RWKV7SModel(cfg, pg_collection=None).cuda().train()
+    _perturb_zero_init_weights(model, loop_gate_value=0.125)
+    peft = RWKV7SLoRA(dim=8, alpha=16, use_nora=use_nora)
+    peft(model)
+    assert not model.hf.model._supports_fused_projections(training=True)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    assert trainable and all(p.dtype == torch.bfloat16 for p in trainable)
+    optimizer = torch.optim.AdamW(trainable, lr=1e-3)
+    tokens = torch.randint(hf_config.vocab_size, (1, 19), device="cuda")
+    labels = tokens.roll(-1, dims=1)
+    for _ in range(2):  # A starts with zero gradient because B is zero-initialized.
+        optimizer.zero_grad(set_to_none=True)
+        loss = model(tokens, labels=labels).mean()
+        assert torch.isfinite(loss)
+        loss.backward()
+        assert all(p.grad is None for p in model.parameters() if not p.requires_grad)
+        assert all(torch.isfinite(p.grad).all() for p in trainable)
+        optimizer.step()
+    assert all(p.grad.count_nonzero() for p in trainable)
+    for i, layer in enumerate(model.hf.model.layers):
+        for projection in (*layer.linear_attn.children(), *layer.mlp.shared_experts.children()):
+            if isinstance(projection, _RWKV7LoRALinear):
+                base = projection.get_base_layer()
+                assert isinstance(base, _TERwkv7sLinear) and base.fp8
+                assert not base.fp8_meta["recipe"].nvfp4()
+        experts = layer.mlp.experts
+        assert experts.up_proj.fp8 and experts.down_proj.fp8
+        assert experts.up_proj.fp8_meta["recipe"].nvfp4() == (mode == "nvfp4_mixed" and i in (1, 2))
+
+    with temporary_distributed_context():
+        base = dict(bridge.export_hf_weights([model], cpu=True, merge_adapter_weights=False, show_progress=False))
+        merged = dict(bridge.export_hf_weights([model], cpu=True, show_progress=False))
+        assert base.keys() == merged.keys()
+        adapter_dir = tmp_path / "adapter"
+        bridge.save_hf_adapter([model], adapter_dir, peft, show_progress=False)
+        saved = load_file(adapter_dir / "adapter_model.safetensors")
+        expected_merged = {}
+        num_adapters = 0
+        for name, module in model.hf.named_modules():
+            if isinstance(module, _RWKV7LoRALinear):
+                num_adapters += 1
+                for factor in ("lora_A", "lora_B"):
+                    torch.testing.assert_close(
+                        saved[f"base_model.model.{name}.{factor}.weight"],
+                        getattr(module, factor)["default"].weight.cpu(),
+                        rtol=0,
+                        atol=0,
+                    )
+                key = f"{name}.weight"
+                torch.testing.assert_close(base[key], module.weight.cpu(), rtol=0, atol=0)
+                assert not torch.equal(base[key], merged[key])
+                expected_merged[key] = (module.weight + module.get_delta_weight("default")).detach().cpu()
+        assert num_adapters == 6 * hf_config.num_hidden_layers and len(saved) == 2 * num_adapters
+        assert json.loads((adapter_dir / "adapter_config.json").read_text()).get("use_nora", False) == use_nora
+        model.merge_lora()
+        unwrapped = dict(bridge.export_hf_weights([model], cpu=True, show_progress=False))
+        for name, weight in unwrapped.items():
+            torch.testing.assert_close(weight, expected_merged.get(name, base[name]), rtol=0, atol=0)
+        bridge.save_hf_pretrained([model], tmp_path / "merged", show_progress=False)
+        reloaded = Rwkv7sForCausalLM.from_pretrained(tmp_path / "merged", dtype=torch.bfloat16)
+        for name, weight in reloaded.state_dict().items():
+            torch.testing.assert_close(weight, unwrapped[name], rtol=0, atol=0)
+
+
+def _require_te_precision(mode):
+    te = pytest.importorskip("transformer_engine.pytorch")
+    if mode == "nvfp4_mixed" and not te.is_nvfp4_available():
+        pytest.skip("Requires a GPU with TE NVFP4 support")
+    if not te.is_fp8_available():
+        pytest.skip("Requires a GPU with TE FP8 support")
+
+
+@pytest.mark.parametrize("mode", ["bf16", "fp8", "nvfp4_mixed"])
+def test_rwkv7s_expert_parallel(tmp_path, mode):
+    if mode != "bf16":
+        _require_te_precision(mode)
+    single_gpu = torch.cuda.device_count() == 1
+    backend = "gloo" if single_gpu else "nccl"
+    if not dist.is_backend_available(backend):
+        pytest.skip(f"Distributed backend {backend} is unavailable")
+    mp.spawn(_expert_parallel_worker, args=(tmp_path, mode, backend), nprocs=2)
+
+
+def _expert_parallel_worker(rank, tmp_path, mode, backend):
+    from megatron.core import dist_checkpointing, mpu
+    from megatron.core.process_groups_config import ProcessGroupCollection
+
+    torch.cuda.set_device(rank if backend == "nccl" else 0)
+    dist.init_process_group(
+        backend,
+        init_method=f"file://{tmp_path / 'rendezvous'}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        mpu.initialize_model_parallel(expert_model_parallel_size=2)
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        torch.manual_seed(2026)
+        hf_config = _tiny_rwkv7s_config(two_round=True)
+        reference = RWKV7SModel(_native_bf16_config(hf_config), pg_collection=None).cuda()
+        _perturb_zero_init_weights(reference, loop_gate_value=0.125)
+        if rank == 0:
+            reference.hf.save_pretrained(tmp_path / "source")
+        dist.barrier()
+        bridge = AutoBridge.from_hf_pretrained(tmp_path / "source")
+        cfg = rwkv7s_pretrain_config(
+            hf_config,
+            low_precision_mode=mode,
+            expert_model_parallel_size=2,
+            router_bias_update_rate=0.01,
+        )
+        cfg.model.checkpoint_layers = True
+        cfg.model.perform_initialization = False
+        model = RWKV7SModelBuilder(cfg.model).build_model(pg).train()
+        bridge.load_hf_weights([model])
+        expected = reference.hf.state_dict()
+        exported = dict(bridge.export_hf_weights([model], show_progress=False))
+        assert exported.keys() == expected.keys()
+        for name, weight in exported.items():
+            torch.testing.assert_close(weight, expected[name], rtol=0, atol=0)
+
+        if mode == "bf16":
+            _assert_bf16_expert_parallel_parity(reference, model, rank)
+        else:
+            _step_te_expert_parallel(model, cfg, rank, pg)
+
+        state = model.sharded_state_dict()
+        for name, shard in state.items():
+            assert shard.replica_id == (0, 0, 0 if ".mlp.experts." in name else rank)
+            if ".mlp.experts." in name:
+                if mode == "bf16":
+                    assert shard.global_shape[0] == 4 and shard.global_offset[0] == 2 * rank
+                else:
+                    prefix, _, idx = name.rpartition(".weight")
+                    assert shard.key == f"{prefix}.weight{2 * rank + int(idx)}"
+        checkpoint_dir = tmp_path / "checkpoint"
+        if rank == 0:
+            checkpoint_dir.mkdir()
+        dist.barrier()
+        dist_checkpointing.save(state, checkpoint_dir)
+        expected = dict(bridge.export_hf_weights([model], show_progress=False))
+        AutoBridge.from_hf_config(hf_config).save_hf_pretrained([model], tmp_path / "exported", show_progress=False)
+        restored_bridge = AutoBridge.from_hf_pretrained(tmp_path / "exported")
+        restored_bridge.load_hf_weights([model])
+        restored = dict(restored_bridge.export_hf_weights([model], show_progress=False))
+        for name, weight in restored.items():
+            torch.testing.assert_close(weight, expected[name], rtol=0, atol=0)
+
+        if mode != "bf16":
+            _step_packed_ep_adapter(model, bridge, rank)
+
+        mpu.destroy_model_parallel()
+        mpu.initialize_model_parallel(expert_model_parallel_size=1)
+        cfg.model.expert_model_parallel_size = 1
+        replica = RWKV7SModelBuilder(cfg.model).build_model(ProcessGroupCollection.use_mpu_process_groups())
+        replica.load_state_dict(dist_checkpointing.load(replica.sharded_state_dict(), checkpoint_dir))
+        reshared = dict(bridge.export_hf_weights([replica], show_progress=False))
+        assert reshared.keys() == expected.keys()
+        for name, weight in reshared.items():
+            torch.testing.assert_close(weight, expected[name], rtol=0, atol=0)
+    finally:
+        mpu.destroy_model_parallel()
+        dist.destroy_process_group()
+
+
+def _assert_bf16_expert_parallel_parity(reference, model, rank):
+    tokens = torch.randint(model.hf.config.vocab_size, (1, 19 + 4 * rank), device="cuda")
+    with torch.no_grad():
+        torch.testing.assert_close(model(tokens), reference(tokens), rtol=0, atol=0)
+
+    full = reference.hf.model.layers[0].mlp.experts
+    local = model.hf.model.layers[0].mlp.experts
+    # Use binary fractions so reductions over different GEMM batch sizes are exact in BF16.
+    with torch.no_grad():
+        for i in range(full.num_experts):
+            full.up_proj[i].fill_((i + 1) / 64)
+        full.down_proj.fill_(1 / 128)
+        for local_param, full_param in zip(local.parameters(), full.parameters()):
+            local_param.copy_(full_param.chunk(2)[rank])
+
+    for scenario in ("cross_rank", "empty_receive", "empty_send", "all_empty"):
+        full.zero_grad()
+        local.zero_grad()
+        count = 3 + 2 * rank
+        routes = [2, 0] if scenario == "cross_rank" else [0, 1]
+        if scenario == "all_empty" or (scenario == "empty_send" and rank == 1):
+            count = 0
+        if scenario == "empty_send":
+            routes = [2, 3]
+        ids = torch.tensor(routes, device="cuda").expand(count, -1)
+        x = torch.zeros((count, full.hidden_dim), device="cuda", dtype=torch.bfloat16)
+        x[:, 0] = 1
+        x.requires_grad_()
+        weights = torch.full((count, 2), 0.5, device="cuda", requires_grad=True)
+        x_local = x.detach().clone().requires_grad_()
+        w_local = weights.detach().clone().requires_grad_()
+        expected = full(x, ids, weights)
+        actual = checkpoint(local, x_local, ids, w_local, use_reentrant=False)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if count:
+            expected.sum().backward()
+        actual.sum().backward()
+        for actual_grad, reference_input in ((x_local.grad, x), (w_local.grad, weights)):
+            expected_grad = reference_input.grad if count else torch.zeros_like(reference_input)
+            torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+        for local_param, full_param in zip(local.parameters(), full.parameters()):
+            grad = full_param.grad if count else torch.zeros_like(full_param)
+            dist.all_reduce(grad)
+            torch.testing.assert_close(local_param.grad, grad.chunk(2)[rank], rtol=0, atol=0)
+
+
+def _step_te_expert_parallel(model, cfg, rank, pg):
+    from megatron.core.distributed import DistributedDataParallel
+    from megatron.core.optimizer import get_megatron_optimizer
+
+    with torch.no_grad():
+        for i, layer in enumerate(model.hf.model.layers):
+            # Both ranks train expert weights. In the last layer only EP rank zero receives rows.
+            scores = [2, 0, 2, 0] if i < len(model.hf.model.layers) - 1 else [2, 2, 0, 0]
+            layer.mlp.gate.e_score_correction_bias.copy_(torch.tensor(scores, device="cuda"))
+    cfg.ddp.overlap_param_gather = False
+    cfg.optimizer.finalize()
+    wrapped = DistributedDataParallel(model.config, cfg.ddp, model, pg_collection=pg)
+    optimizer = get_megatron_optimizer(cfg.optimizer, [wrapped], use_gloo_process_groups=False, pg_collection=pg)
+    assert wrapped.expert_parallel_buffers
+    tokens = torch.randint(model.hf.config.vocab_size, (1, 19 + 4 * rank), device="cuda")
+    local_up = model.hf.model.layers[1].mlp.experts.up_proj.weight0
+    before = local_up.detach().clone()
+    loss = wrapped(tokens, labels=tokens.roll(-1, dims=1)).mean()
+    assert torch.isfinite(loss)
+    forward_counts = [counts.clone() for counts in model._router_expert_counts]
+    loss.backward()
+    assert all(torch.equal(a, b) for a, b in zip(forward_counts, model._router_expert_counts))
+    wrapped.finish_grad_sync()
+    assert torch.isfinite(local_up.main_grad).all() and local_up.main_grad.count_nonzero()
+    # Gloo's coalesced all_gather_into_tensor accesses CUDA buffers from the CPU.
+    # Its list-based CUDA all-gather supports the single-GPU two-process test.
+    gather_context = (
+        patch("megatron.core.distributed.param_and_grad_buffer.dist_all_gather_func", _gloo_cuda_all_gather)
+        if dist.get_backend(pg.dp) == "gloo"
+        else nullcontext()
+    )
+    with gather_context:
+        assert optimizer.step()[0]
+    assert not torch.equal(local_up, before)
+    expected_biases = []
+    for layer, counts in zip(model.hf.model.layers, forward_counts):
+        dist.all_reduce(counts, group=pg.dp)
+        bias = layer.mlp.gate.e_score_correction_bias
+        expected_biases.append(bias + 0.01 * (counts.mean() - counts).sign())
+    model.update_router_bias()
+    for layer, expected in zip(model.hf.model.layers, expected_biases):
+        torch.testing.assert_close(layer.mlp.gate.e_score_correction_bias, expected, rtol=0, atol=0)
+
+
+def _gloo_cuda_all_gather(output, input, *, group, async_op=False):
+    shards = list(output.chunk(dist.get_world_size(group)))
+    return dist.all_gather(shards, input.clone(), group=group, async_op=async_op)
+
+
+def _step_packed_ep_adapter(model, bridge, rank):
+    from megatron.core.packed_seq_params import PackedSeqParams
+
+    model.zero_grad(set_to_none=True)
+    RWKV7SLoRA(dim=8, alpha=16, use_nora=True)(model)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=1e-3)
+    lengths = [0, 9, 19 + 4 * rank]
+    packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=torch.tensor(lengths, device="cuda", dtype=torch.int32))
+    tokens = torch.randint(model.hf.config.vocab_size, (1, lengths[-1]), device="cuda")
+    logits = model(tokens, packed_seq_params=packed)
+    assert logits.shape == (*tokens.shape, model.hf.config.vocab_size)
+    loss = F.cross_entropy(logits.flatten(0, 1), tokens.roll(-1, dims=1).flatten())
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert all(torch.isfinite(p.grad).all() for p in trainable)
+    assert all(p.grad is None for p in model.parameters() if not p.requires_grad)
+    assert model.hf.model.layers[0].linear_attn.v_proj.lora_B["default"].weight.grad.count_nonzero()
+    optimizer.step()
+    merged = dict(bridge.export_hf_weights([model], show_progress=False))
+    assert merged["model.layers.1.mlp.experts.up_proj"].shape[0] == model.hf.config.num_experts
 
 
 def test_rwkv7s_router_bias_update_and_hf_roundtrip(tmp_path):
