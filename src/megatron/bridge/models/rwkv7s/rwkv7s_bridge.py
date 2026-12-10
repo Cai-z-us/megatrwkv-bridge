@@ -8,7 +8,7 @@ from transformers import PretrainedConfig
 
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import ReplicatedMapping
+from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec, ReplicatedMapping
 from megatron.bridge.models.rwkv7.rwkv7_bridge import RWKV7Bridge
 from megatron.bridge.models.rwkv7s.modeling_rwkv7s import RWKV7SModel
 from megatron.bridge.models.rwkv7s.rwkv7s_config import RWKV7SModelConfig
@@ -34,14 +34,41 @@ _RWKV7S_MLP_PARAMS = (
 
 
 class _ReplicatedExpertMapping(ReplicatedMapping):
-    """Map a TE expert matrix to one slice of the HF expert bank."""
+    """Map local expert weights to the packed HF bank, with replication over ETP."""
 
-    is_grouped_export = True
+    @property
+    def is_expert(self) -> bool:
+        """Use the expert process groups for both expert layouts."""
+        return True
+
+    @property
+    def is_grouped_export(self) -> bool:
+        """Assemble the TE matrices across the per-expert conversion tasks."""
+        return ".weight" in self.megatron_param
 
     def hf_to_megatron(self, hf_weights: torch.Tensor, megatron_module: torch.nn.Module) -> torch.Tensor:
-        """Load this expert's matrix from the packed HF tensor."""
-        index = extract_expert_number_from_param(self.megatron_param)
-        return super().hf_to_megatron(hf_weights[index], megatron_module)
+        """Load this rank's expert slice or one TE matrix within that slice."""
+        weights = hf_weights.chunk(self.ep_size, dim=0)[self.ep_rank]
+        if self.is_grouped_export:
+            weights = weights[extract_expert_number_from_param(self.megatron_param)]
+        return super().hf_to_megatron(weights, megatron_module)
+
+    def gather_from_ep_ranks(
+        self,
+        megatron_weights: torch.Tensor,
+        megatron_module: torch.nn.Module | None,
+        hf_param_name: str,
+    ) -> dict[str, torch.Tensor]:
+        """Gather TE matrices for grouped export or concatenate BF16 expert slices."""
+        if self.is_grouped_export or self.ep_size == 1:
+            return super().gather_from_ep_ranks(megatron_weights, megatron_module, hf_param_name)
+        shards = [torch.empty_like(megatron_weights) for _ in range(self.ep_size)]
+        torch.distributed.all_gather(shards, megatron_weights, group=self.ep_group)
+        return {hf_param_name: torch.cat(shards, dim=0)}
+
+    def local_hf_param_specs(self, global_param_name: str | None = None) -> tuple[LocalHFParamSpec, ...]:
+        """Require gathered export when the local BF16 tensor represents a slice."""
+        return () if self.ep_size > 1 else super().local_hf_param_specs(global_param_name)
 
 
 @MegatronModelBridge.register_bridge(source="Rwkv7sForCausalLM", target=RWKV7SModel, model_type="rwkv7s")
@@ -87,13 +114,14 @@ class RWKV7SBridge(RWKV7Bridge):
     def mapping_registry(self) -> MegatronMappingRegistry:
         """Map replicated parameters and pack TE routed expert matrices on export."""
         names = [*self._base_param_names(), "model.loop_gate"]
-        names.extend(f"model.layers.*.mlp.{param}" for param in _RWKV7S_MLP_PARAMS)
+        expert_names = tuple(
+            f"model.layers.*.mlp.{param}" for param in _RWKV7S_MLP_PARAMS if param.startswith("experts.")
+        )
+        names.extend(f"model.layers.*.mlp.{param}" for param in _RWKV7S_MLP_PARAMS if not param.startswith("experts."))
         for head in ("autodeco.temp_fc1", "autodeco.temp_fc2", "autodeco.top_p_fc1", "autodeco.top_p_fc2"):
             names.extend(f"{head}.{param}" for param in ("weight", "bias"))
         return MegatronMappingRegistry(
             *(ReplicatedMapping(megatron_param=f"hf.{name}", hf_param=name) for name in names),
-            *(
-                _ReplicatedExpertMapping(megatron_param=f"hf.{name}.weight*", hf_param=name)
-                for name in ("model.layers.*.mlp.experts.up_proj", "model.layers.*.mlp.experts.down_proj")
-            ),
+            *(_ReplicatedExpertMapping(megatron_param=f"hf.{name}", hf_param=name) for name in expert_names),
+            *(_ReplicatedExpertMapping(megatron_param=f"hf.{name}.weight*", hf_param=name) for name in expert_names),
         )

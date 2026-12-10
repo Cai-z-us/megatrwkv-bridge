@@ -83,16 +83,17 @@ def main() -> None:
     parser.add_argument("--checkpoint-tmix", action=argparse.BooleanOptionalAction)
     parser.add_argument("--freeze-inactive-modules", action=argparse.BooleanOptionalAction)
     parser.add_argument("--router-bias-update-rate", type=float)
+    parser.add_argument("--expert-model-parallel-size", type=int)
     parser.add_argument("--use-te-projections", action=argparse.BooleanOptionalAction)
     parser.add_argument(
         "--low-precision-mode",
         choices=["bf16", "fp8", "nvfp4_mixed"],
-        help="Defaults to nvfp4_mixed for full-parameter training and bf16 for PEFT or --no-use-te-projections",
+        help="Defaults to nvfp4_mixed, or bf16 when --no-use-te-projections is set",
     )
     parser.add_argument(
         "--low-precision-edge-layers",
         type=int,
-        help="Keep this many layers at each end in FP8 in nvfp4_mixed mode (default: 1 for full-parameter training)",
+        help="Keep this many layers at each end in FP8 in nvfp4_mixed mode (default: 1)",
     )
     parser.add_argument("--overlap-grad-reduce", action=argparse.BooleanOptionalAction)
     parser.add_argument("--distributed-optimizer", action=argparse.BooleanOptionalAction)
@@ -141,6 +142,7 @@ def main() -> None:
                 use_te_projections=args.use_te_projections,
                 low_precision_mode=args.low_precision_mode,
                 low_precision_edge_layers=args.low_precision_edge_layers,
+                expert_model_parallel_size=args.expert_model_parallel_size,
             )
         else:
             cfg = rwkv7s_pretrain_config(
@@ -152,6 +154,7 @@ def main() -> None:
                 use_te_projections=args.use_te_projections,
                 low_precision_mode=args.low_precision_mode,
                 low_precision_edge_layers=args.low_precision_edge_layers,
+                expert_model_parallel_size=args.expert_model_parallel_size,
             )
     except ValueError as error:
         parser.error(str(error))

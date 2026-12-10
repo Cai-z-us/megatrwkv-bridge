@@ -33,14 +33,14 @@ The HF config must specify `model_type="rwkv7s"` and
 - `model.loop_gate`, `model.layers.*.mlp.gate.weight`, and persistent buffer
   `model.layers.*.mlp.gate.e_score_correction_bias` are explicitly marked with
   `mark_keep_in_fp32` so they stay in FP32 even under `Float16Module`.
-- Full-parameter training defaults to Transformer Engine `nvfp4_mixed`.
+- Full-parameter, LoRA, and NoRA training default to Transformer Engine `nvfp4_mixed`.
   Routed expert up projections use NVFP4 in interior layers and FP8 in the
   first and last layers. TimeMix projections, shared expert projections,
   and routed expert down projections use FP8 throughout.
-- LoRA and NoRA default to BF16 with native projections. For full-parameter
-  training with native BF16 projections, pass `--low-precision-mode bf16`
-  or `--no-use-te-projections`. To use Transformer Engine with BF16 compute,
-  pass `--low-precision-mode bf16 --use-te-projections`.
+- LoRA and NoRA keep the base projections and routed experts frozen and train
+  the adapters in BF16. Pass `--low-precision-mode fp8` for FP8 base projections
+  throughout, or `--low-precision-mode bf16` for native BF16 projections.
+  Pass `--low-precision-mode bf16 --use-te-projections` for TE with BF16 compute.
 
 ## Smoke test and training
 
@@ -55,8 +55,9 @@ timeout 600s uv run --no-sync python -m torch.distributed.run --nproc_per_node=1
 
 Continued pretraining from a converted RWKV-7S checkpoint (e.g. `34.6b-a3.8b`,
 34.57B A3.76B, 32 layers, 224 experts, top-4, DeepEmbed 16, ROSA 128) on
-8× RTX PRO 6000 with Megatron FSDP `optim_grads` and aux-loss-free router bias
-updates:
+8× RTX PRO 6000 uses EP=8 by default for this expert bank, with 28 routed
+experts per rank, Megatron DDP, and the distributed optimizer. The command
+also enables aux-loss-free router bias updates.
 
 ```bash
 timeout 24h uv run --no-sync python -m torch.distributed.run --standalone --nproc_per_node=8 \

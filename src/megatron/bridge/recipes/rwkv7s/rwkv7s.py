@@ -72,20 +72,21 @@ def rwkv7s_pretrain_config(
     use_te_projections: bool | None = None,
     low_precision_mode: RWKV7SLowPrecisionMode | None = None,
     low_precision_edge_layers: int | None = None,
+    expert_model_parallel_size: int | None = None,
 ) -> ConfigContainer:
-    """Build a data-parallel config with BF16 weights and mixed NVFP4 full training.
+    """Build a training config with BF16 weights and mixed NVFP4 compute.
 
-    PEFT defaults to BF16 compute with native projections.
     Configure the data source, tokenizer, output directories and training budget
     before calling ``pretrain`` or ``finetune``.
     """
     if router_bias_update_rate < 0:
         raise ValueError("router_bias_update_rate must be nonnegative.")
 
-    if peft is not None and (use_te_projections or low_precision_mode in ("fp8", "nvfp4_mixed")):
-        raise ValueError("RWKV-7S use_te_projections and low-precision modes cannot be combined with PEFT.")
+    ep_size = 1 if expert_model_parallel_size is None else expert_model_parallel_size
+    if ep_size < 1 or hf_config.num_experts % ep_size:
+        raise ValueError("expert_model_parallel_size must be a positive divisor of num_experts.")
     if low_precision_mode is None:
-        low_precision_mode = "nvfp4_mixed" if peft is None and use_te_projections is not False else "bf16"
+        low_precision_mode = "bf16" if use_te_projections is False else "nvfp4_mixed"
     if use_te_projections is None:
         use_te_projections = low_precision_mode != "bf16"
     if not use_te_projections and low_precision_mode in ("fp8", "nvfp4_mixed"):
@@ -109,8 +110,8 @@ def rwkv7s_pretrain_config(
     cfg.peft = peft
     cfg.checkpoint.pretrained_checkpoint = pretrained_checkpoint
     cfg.model.perform_initialization = pretrained_checkpoint is None
-    cfg.optimizer.use_distributed_optimizer = use_megatron_fsdp
-    cfg.ddp.use_distributed_optimizer = use_megatron_fsdp
+    cfg.model.expert_model_parallel_size = ep_size
+    cfg.optimizer.use_distributed_optimizer = cfg.ddp.use_distributed_optimizer = use_megatron_fsdp or ep_size > 1
     if use_megatron_fsdp:
         cfg.dist.use_megatron_fsdp = True
         cfg.ddp.use_megatron_fsdp = True
@@ -134,6 +135,7 @@ def rwkv7s_peft_config(
     use_te_projections: bool | None = None,
     low_precision_mode: RWKV7SLowPrecisionMode | None = None,
     low_precision_edge_layers: int | None = None,
+    expert_model_parallel_size: int | None = None,
 ) -> ConfigContainer:
     """Build continued pretraining with frozen base weights and RWKV-7S LoRA/NoRA."""
     return rwkv7s_pretrain_config(
@@ -143,6 +145,7 @@ def rwkv7s_peft_config(
         use_te_projections=use_te_projections,
         low_precision_mode=low_precision_mode,
         low_precision_edge_layers=low_precision_edge_layers,
+        expert_model_parallel_size=expert_model_parallel_size,
     )
 
 
@@ -156,13 +159,14 @@ def rwkv7s_8gpu_pro6000_config(
     use_te_projections: bool | None = None,
     low_precision_mode: RWKV7SLowPrecisionMode | None = None,
     low_precision_edge_layers: int | None = None,
+    expert_model_parallel_size: int | None = None,
 ) -> ConfigContainer:
     """Build an RTX PRO 6000 Blackwell eight-GPU training recipe for RWKV-7S.
 
     Supports the 7.2B-derived sparse presets (``34.6b-a3.8b``, ``y360``, ``y28``, ``y60``)
     and two-round expanded models at 4096, 16384, 32768 and 65536 context lengths.
-    Expanded banks default to Megatron FSDP ``optim_grads`` and layer checkpointing
-    for full-parameter training.
+    Large expert banks that divide evenly across eight ranks default to EP=8 with
+    data-parallel gradient synchronization and the distributed optimizer.
     """
     if (
         getattr(hf_config, "architecture_version", None) != "rwkv7s"
@@ -174,8 +178,14 @@ def rwkv7s_8gpu_pro6000_config(
             "PRO 6000 x8 requires an RWKV-7S config (vocab=65536, head_size=64) and 4k/16k/32k/64k context"
         )
 
+    if expert_model_parallel_size is None:
+        expert_model_parallel_size = 8 if hf_config.num_experts >= 64 and hf_config.num_experts % 8 == 0 else 1
     large_bank = hf_config.num_experts >= 64 or hf_config.num_hidden_layers > 32
-    fsdp = (peft is None and large_bank) if use_megatron_fsdp is None else use_megatron_fsdp
+    fsdp = (
+        use_megatron_fsdp
+        if use_megatron_fsdp is not None
+        else (peft is None and large_bank and expert_model_parallel_size == 1)
+    )
     if fsdp and peft is not None:
         raise ValueError("PRO 6000 x8 FSDP is configured for full-parameter training")
 
@@ -189,6 +199,7 @@ def rwkv7s_8gpu_pro6000_config(
         use_te_projections=use_te_projections,
         low_precision_mode=low_precision_mode,
         low_precision_edge_layers=low_precision_edge_layers,
+        expert_model_parallel_size=expert_model_parallel_size,
     )
     cfg.train.micro_batch_size = 1
     cfg.train.global_batch_size = 8
@@ -202,5 +213,7 @@ def rwkv7s_8gpu_pro6000_config(
         cfg.model.checkpoint_infctx = False
         cfg.model.checkpoint_layers = peft is None or large_bank
     cfg.model.checkpoint_tmix = False
-    cfg.optimizer.use_distributed_optimizer = cfg.ddp.use_distributed_optimizer = peft is None
+    cfg.optimizer.use_distributed_optimizer = cfg.ddp.use_distributed_optimizer = (
+        peft is None or expert_model_parallel_size > 1
+    )
     return cfg

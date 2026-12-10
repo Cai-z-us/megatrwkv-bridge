@@ -109,7 +109,7 @@ def test_builder_config_roundtrip(hf_config):
         "tensor_model_parallel_size",
         "pipeline_model_parallel_size",
         "context_parallel_size",
-        "expert_model_parallel_size",
+        "expert_tensor_parallel_size",
     ],
 )
 def test_reject_model_parallelism(hf_config, field):
@@ -119,6 +119,38 @@ def test_reject_model_parallelism(hf_config, field):
     setattr(cfg, field, 2)
     with pytest.raises(ValueError, match=field):
         RWKV7SModelBuilder(cfg).build_model(Mock())
+
+
+@pytest.mark.parametrize("ep_size", [0, 3])
+def test_reject_invalid_expert_parallel_size(hf_config, ep_size):
+    cfg = _native_bf16_config(hf_config)
+    cfg.expert_model_parallel_size = ep_size
+    with pytest.raises(ValueError, match="expert_model_parallel_size"):
+        RWKV7SModelBuilder(cfg).build_model(None)
+    with pytest.raises(ValueError, match="expert_model_parallel_size"):
+        rwkv7s_pretrain_config(hf_config, expert_model_parallel_size=ep_size)
+
+
+@pytest.mark.parametrize("use_te", [False, True])
+def test_expert_parallel_parameter_tags(hf_config, monkeypatch, use_te):
+    if use_te:
+        pytest.importorskip("transformer_engine.pytorch")
+    cfg = replace(_native_bf16_config(hf_config), use_te_projections=use_te)
+    cfg.use_cpu_initialization = True
+    cfg.expert_model_parallel_size = 2
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    ep = Mock(spec=torch.distributed.ProcessGroup)
+    ep.size.return_value = 2
+    ep.rank.return_value = 1
+    model = RWKV7SModelBuilder(cfg).build_model(Mock(ep=ep))
+    routed_params = {name: param for name, param in model.named_parameters() if ".mlp.experts." in name}
+    assert len(routed_params) == hf_config.num_hidden_layers * (4 if use_te else 2)
+    assert all(not param.allreduce and rwkv7s_sso_param_group(name) == "sso" for name, param in routed_params.items())
+    for layer in model.hf.model.layers:
+        experts = layer.mlp.experts
+        assert experts.local_num_experts == 2
+        assert getattr(layer.mlp.gate.weight, "allreduce", True)
+        assert getattr(layer.mlp.shared_experts.up_proj.weight, "allreduce", True)
 
 
 def test_weight_mapping_covers_every_hf_parameter_and_buffer(hf_config):
@@ -436,20 +468,19 @@ def test_training_entry_profiles_and_callbacks(hf_config, tmp_path, monkeypatch,
     callbacks = call.kwargs["callbacks"] or []
     if profile == "pro6000x8" and mode in {"scratch", "full"}:
         assert any(isinstance(cb, RWKV7SRouterBiasCallback) for cb in callbacks)
-        assert cfg.dist.use_megatron_fsdp and cfg.ddp.use_megatron_fsdp
+        assert cfg.model.expert_model_parallel_size == 8
+        assert not cfg.dist.use_megatron_fsdp and not cfg.ddp.use_megatron_fsdp
         assert cfg.model.infctx_chunk_size == 2048 and cfg.model.checkpoint_infctx
     if export:
         assert any(getattr(cb, "output", None) == tmp_path / "hf-export" for cb in callbacks)
     assert cfg.model.bf16 and cfg.model.resolved_hf_config()["wkv_mode"] == "fp32io16"
+    assert cfg.model.low_precision_mode == "nvfp4_mixed"
+    assert cfg.model.use_te_projections and cfg.model.low_precision_edge_layers == 1
     if mode in {"lora", "nora"}:
-        assert cfg.model.low_precision_mode == "bf16"
-        assert not cfg.model.use_te_projections and cfg.model.low_precision_edge_layers == 0
         assert isinstance(cfg.peft, RWKV7SLoRA)
         assert cfg.peft.dim == cfg.peft.alpha == 8
         assert cfg.peft.use_nora == (mode == "nora")
     else:
-        assert cfg.model.low_precision_mode == "nvfp4_mixed"
-        assert cfg.model.use_te_projections and cfg.model.low_precision_edge_layers == 1
         assert cfg.peft is None
 
 
@@ -462,8 +493,8 @@ def test_training_entry_profiles_and_callbacks(hf_config, tmp_path, monkeypatch,
         (["--low-precision-mode", "bf16", "--use-te-projections"], "bf16", True, None),
         (["--no-use-te-projections", "--low-precision-mode", "fp8"], None, None, "--no-use-te-projections"),
         (["--no-use-te-projections", "--low-precision-mode", "nvfp4_mixed"], None, None, "--no-use-te-projections"),
-        (["--base", "checkpoint", "--use-te-projections"], None, None, "PEFT"),
-        (["--base", "checkpoint", "--low-precision-mode", "fp8"], None, None, "PEFT"),
+        (["--base", "checkpoint", "--use-te-projections"], "nvfp4_mixed", True, None),
+        (["--base", "checkpoint", "--low-precision-mode", "fp8"], "fp8", True, None),
     ],
 )
 def test_training_entry_precision(
@@ -474,10 +505,13 @@ def test_training_entry_precision(
     hf_config.to_json_file(config)
     argv = [str(entry), "--config", str(config), "--output", str(tmp_path), "--mock", "--profile", "generic"]
     monkeypatch.setattr(sys, "argv", argv + options)
-    with patch("megatron.bridge.training.pretrain.pretrain") as pretrain:
+    with (
+        patch("megatron.bridge.training.pretrain.pretrain") as pretrain,
+        patch("megatron.bridge.training.finetune.finetune") as finetune,
+    ):
         if error is None:
             runpy.run_path(str(entry), run_name="__main__")
-            model = pretrain.call_args.args[0].model
+            model = (finetune if "--base" in options else pretrain).call_args.args[0].model
             assert model.low_precision_mode == expected_mode
             assert model.use_te_projections is expected_te
             assert model.low_precision_edge_layers == (1 if expected_mode == "nvfp4_mixed" else 0)
@@ -496,15 +530,15 @@ def test_recipe_fsdp_and_te_projection_contracts(hf_config):
 
     config_34_6b = _rwkv7s_34_6b_config()
     cfg = rwkv7s_8gpu_pro6000_config(config_34_6b, pretrained_checkpoint="rwkv7s-g1m-34.6b-a3.8b")
-    assert cfg.dist.use_megatron_fsdp and cfg.model.use_te_projections
+    assert cfg.model.expert_model_parallel_size == 8 and cfg.model.use_te_projections
+    assert not cfg.dist.use_megatron_fsdp and not cfg.ddp.use_megatron_fsdp
+    assert cfg.optimizer.use_distributed_optimizer and cfg.ddp.use_distributed_optimizer
     assert cfg.model.router_bias_update_rate == pytest.approx(1e-3)
-    with pytest.raises(ValueError, match="use_te_projections"):
-        rwkv7s_8gpu_pro6000_config(
-            config_34_6b,
-            pretrained_checkpoint="rwkv7s-g1m-34.6b-a3.8b",
-            peft=RWKV7SLoRA(dim=8, alpha=8),
-            use_te_projections=True,
-        )
+    assert rwkv7s_8gpu_pro6000_config(config_34_6b, expert_model_parallel_size=4).model.expert_model_parallel_size == 4
+    assert rwkv7s_8gpu_pro6000_config(config_34_6b, expert_model_parallel_size=1).dist.use_megatron_fsdp
+    for num_experts in (28, 66):
+        config_34_6b.num_experts = num_experts
+        assert rwkv7s_8gpu_pro6000_config(config_34_6b).model.expert_model_parallel_size == 1
 
 
 def test_recipe_precision_defaults(hf_config):
@@ -524,15 +558,13 @@ def test_recipe_precision_defaults(hf_config):
 
         peft_cfg = recipe(config, peft=adapter)
         assert peft_cfg.peft is adapter
-        assert peft_cfg.model.low_precision_mode == "bf16"
-        assert not peft_cfg.model.use_te_projections and peft_cfg.model.low_precision_edge_layers == 0
+        assert peft_cfg.model.low_precision_mode == "nvfp4_mixed"
+        assert peft_cfg.model.use_te_projections and peft_cfg.model.low_precision_edge_layers == 1
 
     peft_cfg = rwkv7s_peft_config(hf_config, pretrained_checkpoint="checkpoint", dim=8, alpha=8)
     assert isinstance(peft_cfg.peft, RWKV7SLoRA)
-    assert peft_cfg.model.low_precision_mode == "bf16"
-    assert not peft_cfg.model.use_te_projections and peft_cfg.model.low_precision_edge_layers == 0
-    with pytest.raises(ValueError, match="PEFT"):
-        rwkv7s_peft_config(hf_config, pretrained_checkpoint="checkpoint", dim=8, alpha=8, use_te_projections=True)
+    assert peft_cfg.model.low_precision_mode == "nvfp4_mixed"
+    assert peft_cfg.model.use_te_projections and peft_cfg.model.low_precision_edge_layers == 1
 
 
 @pytest.mark.parametrize("mode", ["fp8", "nvfp4_mixed"])
@@ -544,5 +576,5 @@ def test_recipe_low_precision_wiring(hf_config, mode):
         assert RWKV7SModelConfig.from_dict(cfg.model.as_dict()).low_precision_mode == mode
         with pytest.raises(ValueError, match="use_te_projections"):
             recipe(config, low_precision_mode=mode, use_te_projections=False)
-        with pytest.raises(ValueError, match="PEFT"):
-            recipe(config, low_precision_mode=mode, peft=RWKV7SLoRA(dim=8, alpha=8))
+        peft = recipe(config, low_precision_mode=mode, peft=RWKV7SLoRA(dim=8, alpha=8))
+        assert peft.model.low_precision_mode == mode and peft.model.use_te_projections

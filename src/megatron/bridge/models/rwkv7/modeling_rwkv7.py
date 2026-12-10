@@ -21,14 +21,21 @@ class _RWKV7ReplicaBase(MegatronModule):
     hf: Any
 
     def _configure_replica(
-        self, model_config: RWKV7ModelConfig, pg_collection: Any, *, share_embeddings_and_output_weights: bool
+        self,
+        model_config: RWKV7ModelConfig,
+        pg_collection: Any,
+        *,
+        share_embeddings_and_output_weights: bool,
+        checkpointing_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self.head_chunk_size = model_config.head_chunk_size
         self.infctx_chunk_size = model_config.infctx_chunk_size
         self.detach_infctx_state = model_config.detach_infctx_state
         self.checkpoint_infctx = model_config.checkpoint_infctx
         if model_config.checkpoint_layers:
-            self.hf.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+            self.hf.activation_checkpointing_enable(
+                activation_checkpointing_kwargs={"use_reentrant": False, **(checkpointing_kwargs or {})}
+            )
         if model_config.checkpoint_tmix:
             for layer in self.hf.model.layers:
                 layer.linear_attn.forward = partial(checkpoint, layer.linear_attn.forward, use_reentrant=False)
