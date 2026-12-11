@@ -32,9 +32,12 @@ from megatron.bridge.models.rwkv7s.modeling_rwkv7s import (
     _checkpoint_contexts,
     _CombineAllToAll,
     _DispatchAllToAll,
+    _ep_subgroups,
+    _has_triton_fp8,
     _NativeRwkv7sExperts,
     _pack_fp8_rows,
     _unpack_fp8_rows,
+    _WeightedPreCombine,
 )
 from megatron.bridge.peft.rwkv7 import RWKV7SLoRA
 from megatron.bridge.recipes.rwkv7s import (
@@ -149,7 +152,13 @@ def test_expert_parallel_parameter_tags(hf_config, monkeypatch, use_te):
         pytest.importorskip("transformer_engine.pytorch")
         if not torch.cuda.is_available():
             pytest.skip("Transformer Engine module construction requires CUDA")
-    cfg = replace(_native_bf16_config(hf_config), use_te_projections=use_te, ep_all_to_all_fp8=True)
+    cfg = replace(
+        _native_bf16_config(hf_config),
+        use_te_projections=use_te,
+        ep_all_to_all_fp8=True,
+        ep_all_to_all_fp8_combine=True,
+        ep_overlap_chunks=2,
+    )
     cfg.use_cpu_initialization = True
     cfg.expert_model_parallel_size = 2
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
@@ -163,7 +172,8 @@ def test_expert_parallel_parameter_tags(hf_config, monkeypatch, use_te):
     for layer in model.hf.model.layers:
         experts = layer.mlp.experts
         assert experts.local_num_experts == 2
-        assert experts.ep_all_to_all_fp8
+        assert experts.ep_all_to_all_fp8 and experts.ep_all_to_all_fp8_combine
+        assert experts.ep_overlap_chunks == 2
         assert getattr(layer.mlp.gate.weight, "allreduce", True)
         assert getattr(layer.mlp.shared_experts.up_proj.weight, "allreduce", True)
 
@@ -224,7 +234,7 @@ def _check_expert_parallel_dispatch(rank, group, hf_config):
                 torch.testing.assert_close(shard.grad, grad.chunk(2)[rank].to(dtype), **tol)
 
 
-def _check_fp8_collectives(rank, group):
+def _check_fp8_collectives(rank, group, fp8_combine):
     # Rank 0 sends two rows to rank 1. The reverse leg has an empty sender.
     send, recv = ([0, 2], [0, 0]) if rank == 0 else ([0, 0], [2, 0])
     rows = (torch.arange(258, dtype=torch.bfloat16).reshape(2, 129) / 256).transpose(0, 1).contiguous().T
@@ -232,27 +242,28 @@ def _check_fp8_collectives(rank, group):
     x = rows[: sum(send)].requires_grad_()
     w = weights[: sum(send)].requires_grad_()
     with patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as a2a:
-        received, received_weights = _DispatchAllToAll.apply(x, w, send, recv, send, recv, group, True, None)
-        (received.float().sum() + received_weights.square().sum()).backward()
+        received, received_weights = _DispatchAllToAll.apply(x, w, send, recv, send, recv, group, True, fp8_combine)
+        (received.mul(rows[: sum(recv)]).float().sum() + received_weights.square().sum()).backward()
+    combine_wire_dtype = torch.uint8 if fp8_combine else torch.bfloat16
     assert [call.args[1].dtype for call in a2a.call_args_list] == [
         torch.float32,
         torch.uint8,
-        torch.bfloat16,
+        combine_wire_dtype,
         torch.float32,
     ]
     assert a2a.call_args_list[1].args[1].shape == (sum(send), 133)
+    expected = _unpack_fp8_rows(_pack_fp8_rows(rows), 129, rows.dtype)
     torch.testing.assert_close(received, rows[: sum(recv)], rtol=0.07, atol=0.001)
     torch.testing.assert_close(received_weights, weights[: sum(recv)], rtol=0, atol=0)
-    torch.testing.assert_close(x.grad, torch.ones_like(x), rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, (expected if fp8_combine else rows)[: sum(send)], rtol=0, atol=0)
     torch.testing.assert_close(w.grad, 2 * w, rtol=0, atol=0)
 
-    y = received.detach().requires_grad_()
+    y = rows[: sum(recv)].detach().requires_grad_()
     with patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as a2a:
-        returned = _CombineAllToAll.apply(y, recv, send, group, True)
+        returned = _CombineAllToAll.apply(y, recv, send, group, True, fp8_combine)
         returned.backward(rows[: sum(send)])
-    assert [call.args[1].dtype for call in a2a.call_args_list] == [torch.bfloat16, torch.uint8]
-    expected = _unpack_fp8_rows(_pack_fp8_rows(rows), 129, rows.dtype)
-    torch.testing.assert_close(returned, expected[: sum(send)], rtol=0, atol=0)
+    assert [call.args[1].dtype for call in a2a.call_args_list] == [combine_wire_dtype, torch.uint8]
+    torch.testing.assert_close(returned, (expected if fp8_combine else rows)[: sum(send)], rtol=0, atol=0)
     torch.testing.assert_close(y.grad, expected[: sum(recv)], rtol=0, atol=0)
 
 
@@ -314,27 +325,46 @@ def _check_ep_feed_forward(group, hf_config):
     ):
         load.return_value.pretrain_cmix_tokenshift_bf16.side_effect = token_shift
         load.return_value.pretrain_cmix_deepembed_rosa_bf16.side_effect = epilogue
-        results = []
-        for forward in (reference_forward, parallel_mlp):
+
+        def run(forward, tokens, chunks):
+            parallel_mlp.experts.ep_overlap_chunks = chunks
             parallel.zero_grad()
             parallel.update_router_bias(apply_update=False)
-            inputs = [t.detach().requires_grad_() for t in (hidden, shift, residual)]
-            out, state = checkpoint(
-                forward,
-                *inputs,
-                use_reentrant=False,
-                context_fn=_checkpoint_contexts,
-                input_ids=ids,
-                rosa_tokens=ids.flatten(),
-                cu_seq_lens_q=cu_seqlens,
-            )
+            inputs = [t.detach().requires_grad_() for t in (tokens, shift, residual)]
+            with (
+                patch.object(
+                    parallel_mlp.shared_experts, "forward", wraps=parallel_mlp.shared_experts.forward
+                ) as shared,
+                patch.object(parallel_mlp.experts, "forward", wraps=parallel_mlp.experts.forward) as routed,
+            ):
+                out, state = checkpoint(
+                    forward,
+                    *inputs,
+                    use_reentrant=False,
+                    context_fn=_checkpoint_contexts,
+                    input_ids=ids,
+                    rosa_tokens=ids.flatten(),
+                    cu_seq_lens_q=cu_seqlens,
+                )
+            assert shared.call_count == chunks
+            routed.assert_called_once()
             forward_counts = parallel._router_expert_counts[0].clone()
+            assert forward_counts.sum() == tokens.size(1) * hf_config.num_experts_per_tok
             (out.float().sum() + state.float().sum()).backward()
             torch.testing.assert_close(parallel._router_expert_counts[0], forward_counts, rtol=0, atol=0)
             grads = {name: param.grad.clone() for name, param in trainable.items()}
             assert all(grad.count_nonzero() for grad in grads.values())
-            results.append((out, state, [t.grad for t in inputs], grads, forward_counts))
-        torch.testing.assert_close(results[0], results[1], rtol=0.016, atol=0.001)
+            return out, state, [t.grad for t in inputs], grads, forward_counts
+
+        single = run(parallel_mlp, hidden, 1)
+        torch.testing.assert_close(single, run(reference_forward, hidden, 1), rtol=0.016, atol=0.001)
+        torch.testing.assert_close(single, run(parallel_mlp, hidden, 2), rtol=0.016, atol=0.008)
+        # Equal chunks make the BF16 LoRA gradient accumulation exact and let
+        # us check the forward, backward and checkpoint counts bit for bit.
+        repeated = hidden[:, :2].repeat(1, 2, 1)
+        torch.testing.assert_close(run(parallel_mlp, repeated, 1), run(parallel_mlp, repeated, 2), rtol=0, atol=0)
+        uneven = hidden.flatten(0, 1)[: (4 if group.rank() == 0 else 3)]
+        assert not parallel_mlp.experts.use_chunked_dispatch(uneven)
 
 
 def _rwkv7s_ep_worker(rank, rendezvous, hf_config):
@@ -343,7 +373,8 @@ def _rwkv7s_ep_worker(rank, rendezvous, hf_config):
     try:
         group = dist.group.WORLD
         _check_expert_parallel_dispatch(rank, group, hf_config)
-        _check_fp8_collectives(rank, group)
+        for fp8_combine in (False, True):
+            _check_fp8_collectives(rank, group, fp8_combine)
         _check_ep_feed_forward(group, hf_config)
     finally:
         dist.destroy_process_group()
@@ -352,6 +383,82 @@ def _rwkv7s_ep_worker(rank, rendezvous, hf_config):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo for CPU expert parallelism")
 def test_expert_parallel_collectives_and_feed_forward(hf_config, tmp_path):
     mp.spawn(_rwkv7s_ep_worker, args=(f"file://{tmp_path / 'ep_rendezvous'}", hf_config), nprocs=2)
+
+
+def _rwkv7s_hierarchical_ep_worker(rank, rendezvous, hf_config):
+    from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(seconds=30))
+    try:
+        world = dist.group.WORLD
+        serial = _NativeRwkv7sExperts(Rwkv7sExperts(hf_config), None, ep_all_to_all_fp8=False).float()
+        cfg = replace(_native_bf16_config(hf_config), ep_hierarchical_group_size=2)
+        cfg.expert_model_parallel_size = 4
+        cfg.use_cpu_initialization = True
+        local = RWKV7SModel(cfg, Mock(ep=world)).hf.model.layers[0].mlp.experts.float()
+        assert dist.get_process_group_ranks(local.intra_group) == [rank // 2 * 2, rank // 2 * 2 + 1]
+        inter_ranks = [rank % 2, rank % 2 + 2]
+        assert dist.get_process_group_ranks(local.inter_group) == inter_ranks
+        assert _ep_subgroups(world, 2) == (local.intra_group, local.inter_group)
+
+        generator = torch.Generator().manual_seed(56)
+        with torch.no_grad():
+            for full, shard in zip(serial.parameters(), local.parameters(), strict=True):
+                full.copy_(0.1 * torch.randn(full.shape, generator=generator))
+                shard.copy_(full[rank : rank + 1])
+
+        cases = (
+            ([[2, 3, 4], [0, 1, 3], [4, 4, 4]], [[3, 2, 4], [1, 0, 4]], [[1, 0, 4], [3, 2, 0]], [[0, 1, 4]]),
+            ([[2, 3, 4], [2, 4, 4]], [], [[4, 4, 4]], []),
+            ([], [[4, 4, 4]], [], []),
+        )
+        for routes in cases:
+            ids = torch.tensor(routes[rank], dtype=torch.long).reshape(-1, 3)
+            x = torch.randn((len(ids), hf_config.hidden_size), generator=generator, requires_grad=True)
+            w = torch.rand(ids.shape, generator=generator, requires_grad=True)
+            ref_x, ref_w = x.detach().requires_grad_(), w.detach().requires_grad_()
+            serial.zero_grad()
+            local.zero_grad()
+            baseline = serial(ref_x, ids, ref_w)
+
+            def unique_count(source, subgroup):
+                return sum(any(expert < 4 and expert // 2 == subgroup for expert in row) for row in routes[source])
+
+            send_splits = [unique_count(rank, subgroup) for subgroup in range(2)]
+            recv_splits = [unique_count(peer, rank // 2) for peer in inter_ranks]
+            shared = Mock()
+            with patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as a2a:
+                actual = checkpoint(local, x, ids, w, use_reentrant=False, run_shared=shared)
+            shared.assert_called_once_with()
+            dispatch, combine = [
+                call
+                for call in a2a.call_args_list
+                if call.kwargs["group"] is local.inter_group
+                and call.args[1].is_floating_point()
+                and call.args[1].ndim == 2
+            ]
+            assert dispatch.args[2:4] == (recv_splits, send_splits)
+            assert combine.args[2:4] == (send_splits, recv_splits)
+            assert dispatch.args[1].shape == (sum(send_splits), hf_config.hidden_size)
+            assert combine.args[1].shape == (sum(recv_splits), hf_config.hidden_size)
+            torch.testing.assert_close(actual, baseline, rtol=1e-5, atol=1e-6)
+            upstream = torch.randn(actual.shape, generator=generator)
+            baseline.backward(upstream)
+            actual.backward(upstream)
+            torch.testing.assert_close(x.grad, ref_x.grad, rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(w.grad, ref_w.grad, rtol=1e-5, atol=1e-6)
+            assert w.grad[ids == 4].count_nonzero() == 0
+            for full, shard in zip(serial.parameters(), local.parameters(), strict=True):
+                dist.all_reduce(full.grad, group=world)
+                torch.testing.assert_close(shard.grad, full.grad[rank : rank + 1], rtol=1e-5, atol=1e-6)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo for CPU expert parallelism")
+def test_hierarchical_expert_parallel_collectives(hf_config, tmp_path):
+    mp.spawn(_rwkv7s_hierarchical_ep_worker, args=(f"file://{tmp_path / 'hierarchical_ep'}", hf_config), nprocs=4)
 
 
 @pytest.mark.parametrize(("num_rows", "width"), [(0, 256), (0, 129), (1, 129), (3, 129), (3, 256)])
@@ -371,6 +478,42 @@ def test_fp8_wire_packing(num_rows, width):
     if num_rows > 1:
         assert restored[0].count_nonzero() == 0
     torch.testing.assert_close(restored, rows, rtol=0.067, atol=1e-7)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_triton_fp8_wire_packing(dtype):
+    if not _has_triton_fp8(torch.device("cuda")):
+        pytest.skip("Requires Triton E4M3FN support")
+    rows = torch.randn(512, 5, generator=torch.Generator().manual_seed(18)).T.to(dtype)
+    rows[0].zero_()
+    rows[:, :128] *= 1e-6
+    reference = _pack_fp8_rows(rows.float())
+    packed = _pack_fp8_rows(rows.cuda())
+    torch.testing.assert_close(packed.cpu(), reference, rtol=0, atol=0)
+    restored = _unpack_fp8_rows(packed, 512, dtype)
+    expected = _unpack_fp8_rows(reference, 512, torch.float32).to(dtype)
+    torch.testing.assert_close(restored.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize(("need_local", "need_weights"), [(True, True), (False, True), (True, False)])
+@pytest.mark.parametrize("num_routes", [0, 9])
+def test_triton_weighted_precombine_backward(need_local, need_weights, num_routes):
+    pytest.importorskip("triton")
+    generator = torch.Generator().manual_seed(26)
+    rows = torch.randn(513, num_routes, generator=generator).T.to(torch.bfloat16)
+    weights = torch.rand(num_routes, generator=generator)
+    indices = torch.arange(num_routes) % 3
+    upstream = torch.randn(513, 3, generator=generator).T.to(torch.bfloat16)
+    grads = []
+    for device in ("cpu", "cuda"):
+        x = rows.to(device).detach().requires_grad_(need_local)
+        w = weights.to(device).detach().requires_grad_(need_weights)
+        out = _WeightedPreCombine.apply(x, w, indices.to(device), 3)
+        out.backward(upstream.to(device))
+        grads.append([tensor.grad.cpu() for tensor in (x, w) if tensor.requires_grad])
+    torch.testing.assert_close(grads[0], grads[1], rtol=1e-5, atol=1e-6)
 
 
 def test_weight_mapping_covers_every_hf_parameter_and_buffer(hf_config):
@@ -639,6 +782,44 @@ def test_fp8_wire_config_resolution(hf_config, mode, use_te, override, expected)
     restored = RWKV7SModelConfig.from_dict(cfg.as_dict())
     assert restored.ep_all_to_all_fp8 is override
     assert restored.resolved_ep_all_to_all_fp8() is expected
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ep_all_to_all_fp8_combine", 1),
+        ("ep_hierarchical_group_size", 1),
+        ("ep_hierarchical_group_size", 2.0),
+        ("ep_overlap_chunks", 0),
+        ("ep_overlap_chunks", True),
+    ],
+)
+def test_ep_optimization_config_validation(hf_config, field, value):
+    with pytest.raises(ValueError, match=field):
+        replace(_native_bf16_config(hf_config), **{field: value})
+
+
+def test_ep_optimization_config_resolution(hf_config):
+    config = _native_bf16_config(hf_config)
+    assert config.ep_overlap_chunks == 1
+    assert config.ep_all_to_all_fp8_combine is None
+    assert config.resolved_ep_all_to_all_fp8_combine() is False
+    for ep_size in (1, 2, 4, 8, 16):
+        assert config.resolved_ep_hierarchical_group_size(ep_size) is None
+
+    low_prec = replace(config, low_precision_mode="nvfp4_mixed", use_te_projections=True)
+    assert low_prec.resolved_ep_all_to_all_fp8() is True
+    assert low_prec.resolved_ep_all_to_all_fp8_combine() is True
+    assert replace(low_prec, ep_all_to_all_fp8_combine=False).resolved_ep_all_to_all_fp8_combine() is False
+
+    config = replace(config, ep_all_to_all_fp8_combine=True, ep_hierarchical_group_size=2, ep_overlap_chunks=2)
+    restored = RWKV7SModelConfig.from_dict(config.as_dict())
+    assert restored.resolved_ep_all_to_all_fp8_combine() is True
+    assert restored.resolved_ep_hierarchical_group_size(4) == 2
+    assert restored.ep_overlap_chunks == 2
+    for ep_size in (1, 2, 3, 5):
+        with pytest.raises(ValueError, match="ep_hierarchical_group_size"):
+            restored.resolved_ep_hierarchical_group_size(ep_size)
 
 
 def test_router_bias_update_math(hf_config):
