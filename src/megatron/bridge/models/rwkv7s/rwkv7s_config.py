@@ -34,6 +34,12 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     """Keep this many layers at each end in FP8 in nvfp4_mixed mode."""
     ep_all_to_all_fp8: bool | None = None
     """Use FP8 for EP dispatch forward and combine backward. None follows projection precision."""
+    ep_all_to_all_fp8_combine: bool | None = None
+    """Use FP8 for EP combine forward and dispatch backward. None follows ep_all_to_all_fp8."""
+    ep_hierarchical_group_size: int | None = None
+    """Number of contiguous EP ranks per subgroup for two-level hierarchical A2A. None disables it."""
+    ep_overlap_chunks: int = 1
+    """Number of token chunks in the intra-layer EP communication pipeline."""
 
     def __post_init__(self) -> None:
         self.validate_low_precision()
@@ -46,6 +52,13 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
             raise ValueError("low_precision_edge_layers must be a nonnegative integer.")
         if self.ep_all_to_all_fp8 is not None and type(self.ep_all_to_all_fp8) is not bool:
             raise ValueError("ep_all_to_all_fp8 must be a bool or None.")
+        if self.ep_all_to_all_fp8_combine is not None and type(self.ep_all_to_all_fp8_combine) is not bool:
+            raise ValueError("ep_all_to_all_fp8_combine must be a bool or None.")
+        group_size = self.ep_hierarchical_group_size
+        if group_size is not None and (type(group_size) is not int or group_size < 2):
+            raise ValueError("ep_hierarchical_group_size must be an integer >= 2 or None.")
+        if type(self.ep_overlap_chunks) is not int or self.ep_overlap_chunks < 1:
+            raise ValueError("ep_overlap_chunks must be a positive integer.")
         if self.low_precision_mode != "bf16":
             self.use_te_projections = True
 
@@ -54,6 +67,21 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
         if self.ep_all_to_all_fp8 is not None:
             return self.ep_all_to_all_fp8
         return self.low_precision_mode != "bf16" and self.use_te_projections
+
+    def resolved_ep_all_to_all_fp8_combine(self) -> bool:
+        """Resolve the FP8 wire setting for combine forward and dispatch backward."""
+        if self.ep_all_to_all_fp8_combine is not None:
+            return self.ep_all_to_all_fp8_combine
+        return self.resolved_ep_all_to_all_fp8()
+
+    def resolved_ep_hierarchical_group_size(self, ep_size: int) -> int | None:
+        """Resolve the subgroup size for the configured expert-parallel degree."""
+        group_size = self.ep_hierarchical_group_size
+        if group_size is None:
+            return None
+        if not 1 < group_size < ep_size or ep_size % group_size:
+            raise ValueError("ep_hierarchical_group_size must be a proper divisor of expert_model_parallel_size.")
+        return group_size
 
     def resolved_hf_config(self) -> dict[str, Any]:
         """Apply declared architecture overrides to the HF construction config."""
