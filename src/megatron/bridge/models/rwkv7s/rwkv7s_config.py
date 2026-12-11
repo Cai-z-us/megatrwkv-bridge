@@ -32,6 +32,8 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     """Compute precision for TE projections; weights are stored in BF16."""
     low_precision_edge_layers: int = 1
     """Keep this many layers at each end in FP8 in nvfp4_mixed mode."""
+    ep_all_to_all_fp8: bool | None = None
+    """Use FP8 for EP dispatch forward and combine backward. None follows projection precision."""
 
     def __post_init__(self) -> None:
         self.validate_low_precision()
@@ -42,8 +44,16 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
             raise ValueError(f"Unsupported RWKV-7S low_precision_mode: {self.low_precision_mode!r}.")
         if type(self.low_precision_edge_layers) is not int or self.low_precision_edge_layers < 0:
             raise ValueError("low_precision_edge_layers must be a nonnegative integer.")
+        if self.ep_all_to_all_fp8 is not None and type(self.ep_all_to_all_fp8) is not bool:
+            raise ValueError("ep_all_to_all_fp8 must be a bool or None.")
         if self.low_precision_mode != "bf16":
             self.use_te_projections = True
+
+    def resolved_ep_all_to_all_fp8(self) -> bool:
+        """Resolve the wire precision from the explicit override or projection settings."""
+        if self.ep_all_to_all_fp8 is not None:
+            return self.ep_all_to_all_fp8
+        return self.low_precision_mode != "bf16" and self.use_te_projections
 
     def resolved_hf_config(self) -> dict[str, Any]:
         """Apply declared architecture overrides to the HF construction config."""

@@ -10,7 +10,8 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import cache
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any
+from types import MethodType
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
@@ -23,7 +24,6 @@ from megatron.core.transformer.module import (
     mark_keep_in_fp32,
 )
 from megatron.core.utils import get_pg_rank, get_pg_size, make_sharded_tensor_for_checkpoint
-from torch.distributed.nn.functional import all_to_all_single
 from torch.utils.checkpoint import checkpoint
 
 from megatron.bridge.models.rwkv7.modeling_rwkv7 import _RWKV7ReplicaBase
@@ -33,7 +33,7 @@ from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 
 if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
-    from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
+    from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts, Rwkv7sFeedForward
 
 try:
     from transformer_engine.pytorch import Linear as _TELinearBase
@@ -118,6 +118,210 @@ def _checkpoint_contexts() -> tuple[AbstractContextManager[None], AbstractContex
     return nullcontext(), _recompute_context()
 
 
+_FP8_WIRE_DTYPE = torch.float8_e4m3fn
+_FP8_WIRE_MAX = torch.finfo(_FP8_WIRE_DTYPE).max
+_FP8_SCALE_MIN = 1e-30
+
+
+def _pack_fp8_rows(rows: torch.Tensor) -> torch.Tensor:
+    num_rows, width = rows.shape
+    block_size = width if width % 128 else 128
+    num_blocks = width // block_size
+    if num_rows == 0:
+        return rows.new_empty((0, width + 4 * num_blocks), dtype=torch.uint8)
+    work_dtype = rows.dtype if rows.dtype in (torch.bfloat16, torch.float32) else torch.float32
+    blocks = rows.reshape(num_rows, num_blocks, block_size).to(work_dtype)
+    scales = (blocks.abs().amax(dim=-1).float() / _FP8_WIRE_MAX).clamp_min_(_FP8_SCALE_MIN)
+    inv_scales = (1.0 / scales).to(work_dtype).unsqueeze(-1)
+    values = (blocks * inv_scales).to(_FP8_WIRE_DTYPE).reshape(num_rows, width)
+    return torch.cat((values.view(torch.uint8), scales.view(torch.uint8)), dim=1)
+
+
+def _unpack_fp8_rows(packed: torch.Tensor, width: int, dtype: torch.dtype) -> torch.Tensor:
+    if packed.size(0) == 0:
+        return packed.new_empty((0, width), dtype=dtype)
+    scale_bytes = packed[:, width:]
+    if width % 4:
+        # A dtype view requires aligned row strides and storage offset.
+        scale_bytes = scale_bytes.clone(memory_format=torch.contiguous_format)
+    work_dtype = dtype if dtype in (torch.bfloat16, torch.float32) else torch.float32
+    scales = scale_bytes.view(torch.float32).to(work_dtype)
+    values = packed[:, :width].view(_FP8_WIRE_DTYPE).to(work_dtype).reshape(packed.size(0), scales.size(1), -1)
+    return (values * scales.unsqueeze(-1)).reshape(packed.size(0), width).to(dtype)
+
+
+@cache
+def _ep_comm_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)  # type: ignore[no-untyped-call]  # PyTorch's Stream constructor is untyped.
+
+
+def _all_to_all_single(
+    recv: torch.Tensor,
+    send: torch.Tensor,
+    recv_splits: list[int],
+    send_splits: list[int],
+    group: dist.ProcessGroup,
+    comm_stream: torch.cuda.Stream | None = None,
+) -> None:
+    if comm_stream is None:
+        dist.all_to_all_single(recv, send, recv_splits, send_splits, group=group)
+        return
+    compute_stream = torch.cuda.current_stream(send.device)
+    comm_stream.wait_stream(compute_stream)
+    send.record_stream(comm_stream)
+    recv.record_stream(comm_stream)
+    with torch.cuda.stream(comm_stream):
+        # Keep all allocations on compute_stream so PyTorch does not maintain
+        # a separate caching allocator pool for comm_stream.
+        work = cast(
+            dist.Work, dist.all_to_all_single(recv, send, recv_splits, send_splits, group=group, async_op=True)
+        )
+        work.block_current_stream()
+
+
+def _all_to_all_rows(
+    rows: torch.Tensor,
+    recv_splits: list[int],
+    send_splits: list[int],
+    group: dist.ProcessGroup,
+    *,
+    fp8: bool,
+    comm_stream: torch.cuda.Stream | None = None,
+) -> torch.Tensor:
+    with torch.no_grad():
+        send = _pack_fp8_rows(rows) if fp8 else rows.contiguous()
+        recv = send.new_empty(sum(recv_splits), send.size(1))
+        _all_to_all_single(recv, send, recv_splits, send_splits, group, comm_stream)
+        if comm_stream is not None:
+            return recv
+        return _unpack_fp8_rows(recv, rows.size(1), rows.dtype) if fp8 else recv
+
+
+class _DispatchAllToAll(torch.autograd.Function):
+    """Exchange route weights and rows together in autograd to fix collective ordering on empty ranks."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        rows: torch.Tensor,
+        weights: torch.Tensor,
+        send_unique_splits: list[int],
+        recv_unique_splits: list[int],
+        send_route_splits: list[int],
+        recv_route_splits: list[int],
+        group: dist.ProcessGroup,
+        fp8: bool,
+        pre_dispatched: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.group = group
+        ctx.fp8 = fp8
+        ctx.send_unique_splits, ctx.recv_unique_splits = send_unique_splits, recv_unique_splits
+        ctx.send_route_splits, ctx.recv_route_splits = send_route_splits, recv_route_splits
+        if pre_dispatched is not None:
+            recv_rows, recv_weights = pre_dispatched
+            return recv_rows.view_as(recv_rows), recv_weights.view_as(recv_weights)
+        weights_contig = weights.contiguous()
+        recv_weights = weights_contig.new_empty(sum(recv_route_splits))
+        dist.all_to_all_single(recv_weights, weights_contig, recv_route_splits, send_route_splits, group=group)
+        recv_rows = _all_to_all_rows(rows, recv_unique_splits, send_unique_splits, group, fp8=fp8)
+        return recv_rows, recv_weights
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_rows: torch.Tensor | None, grad_weights: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, ...]:
+        rows: torch.Tensor | None = None
+        if ctx.needs_input_grad[0] and grad_rows is not None:
+            send_rows = grad_rows.to(torch.bfloat16) if ctx.fp8 else grad_rows
+            rows = _all_to_all_rows(
+                send_rows, ctx.send_unique_splits, ctx.recv_unique_splits, ctx.group, fp8=False
+            ).to(grad_rows.dtype)
+        weights: torch.Tensor | None = None
+        if ctx.needs_input_grad[1] and grad_weights is not None:
+            weights = grad_weights.new_empty(sum(ctx.send_route_splits))
+            dist.all_to_all_single(
+                weights, grad_weights.contiguous(), ctx.send_route_splits, ctx.recv_route_splits, group=ctx.group
+            )
+        return rows, weights, None, None, None, None, None, None, None
+
+
+class _WeightedPreCombine(torch.autograd.Function):
+    """Weight and sum local expert outputs in chunks without materializing FP32 [routes, H] buffers."""
+
+    _CHUNK_ROWS = 4096
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        local_out: torch.Tensor,
+        route_weights: torch.Tensor,
+        recv_indices: torch.Tensor,
+        num_unique: int,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(local_out, route_weights, recv_indices)
+        combined = local_out.new_zeros((num_unique, local_out.size(-1)))
+        for idx, out, w in zip(
+            recv_indices.split(_WeightedPreCombine._CHUNK_ROWS),
+            local_out.split(_WeightedPreCombine._CHUNK_ROWS),
+            route_weights.split(_WeightedPreCombine._CHUNK_ROWS),
+            strict=True,
+        ):
+            combined.index_add_(0, idx, (out.float() * w.float().unsqueeze(-1)).to(local_out.dtype))
+        return combined
+
+    @staticmethod
+    def backward(ctx: Any, grad_combined: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        local_out, route_weights, recv_indices = ctx.saved_tensors
+        grad_local = local_out.new_empty(local_out.shape) if ctx.needs_input_grad[0] else None
+        weight_chunks: list[torch.Tensor] = []
+        offset = 0
+        for idx, out, w in zip(
+            recv_indices.split(_WeightedPreCombine._CHUNK_ROWS),
+            local_out.split(_WeightedPreCombine._CHUNK_ROWS),
+            route_weights.split(_WeightedPreCombine._CHUNK_ROWS),
+            strict=True,
+        ):
+            grad_routed = grad_combined.index_select(0, idx)
+            next_offset = offset + idx.size(0)
+            if grad_local is not None:
+                grad_local[offset:next_offset] = (grad_routed.float() * w.float().unsqueeze(-1)).to(local_out.dtype)
+            if ctx.needs_input_grad[1]:
+                weight_chunks.append((grad_routed.float() * out.float()).sum(dim=-1))
+            offset = next_offset
+        grad_weights: torch.Tensor | None = None
+        if ctx.needs_input_grad[1]:
+            grad_weights = (
+                torch.cat(weight_chunks).to(route_weights.dtype)
+                if weight_chunks
+                else route_weights.new_zeros(route_weights.shape)
+            )
+        return grad_local, grad_weights, None, None
+
+
+class _CombineAllToAll(torch.autograd.Function):
+    """Exchange pre-combined rows without FP8 quantization in the forward pass."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        rows: torch.Tensor,
+        send_splits: list[int],
+        recv_splits: list[int],
+        group: dist.ProcessGroup,
+        fp8: bool,
+    ) -> torch.Tensor:
+        ctx.group = group
+        ctx.fp8 = fp8
+        ctx.send_splits, ctx.recv_splits = send_splits, recv_splits
+        send = rows.to(torch.bfloat16) if fp8 else rows
+        return _all_to_all_rows(send, recv_splits, send_splits, group, fp8=False).to(rows.dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        grad_rows = _all_to_all_rows(grad_output, ctx.send_splits, ctx.recv_splits, ctx.group, fp8=ctx.fp8)
+        return grad_rows, None, None, None, None
+
+
 def _dispatch_experts(
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
@@ -126,44 +330,100 @@ def _dispatch_experts(
     local_num_experts: int,
     ep_group: dist.ProcessGroup | None,
     run_local: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    fp8: bool = False,
+    run_shared: Callable[[], None] | None = None,
 ) -> torch.Tensor:
-    """Dispatch in global expert order and combine on the original token rank."""
+    """Dispatch unique token rows per EP rank and combine expert contributions locally."""
     ep_size = get_pg_size(ep_group)
     # Start in HF's top-k-position-major order within each expert.
     expert_ids, order = top_k_index.T.reshape(-1).sort(stable=True)
     # HF uses num_experts as a sentinel for a masked route.
-    rank_boundaries = local_num_experts * torch.arange(ep_size + 1, device=expert_ids.device, dtype=expert_ids.dtype)
-    send_counts = torch.searchsorted(expert_ids, rank_boundaries).diff()
-    if ep_size > 1:
-        recv_counts = torch.empty_like(send_counts)
-        dist.all_to_all_single(recv_counts, send_counts, group=ep_group)
-        send_splits, recv_splits = torch.stack((send_counts, recv_counts)).tolist()
-        num_routes = sum(send_splits)
-    else:
-        num_routes = send_counts.item()
+    ranks = torch.arange(ep_size + 1, device=expert_ids.device, dtype=expert_ids.dtype)
+    route_offsets = torch.searchsorted(expert_ids, local_num_experts * ranks)
+    num_routes = route_offsets[-1].item()
     expert_ids, order = expert_ids[:num_routes], order[:num_routes]
-    token_indices = order.remainder(max(hidden_states.size(0), 1))
-    rows = hidden_states.index_select(0, token_indices)
+    num_tokens = max(hidden_states.size(0), 1)
+    token_indices = order.remainder(num_tokens)
+    weights = top_k_weights.T.reshape(-1).index_select(0, order)
 
     if ep_size == 1:
-        rows = run_local(rows, expert_ids)
-    else:
-        recv_size = sum(recv_splits)
-
-        local_ids = expert_ids.remainder(local_num_experts)
-        received_ids = local_ids.new_empty(recv_size)
-        dist.all_to_all_single(received_ids, local_ids, recv_splits, send_splits, group=ep_group)
-        received = all_to_all_single(
-            rows.new_empty(recv_size, rows.size(-1)), rows, recv_splits, send_splits, group=ep_group
+        rows = run_local(hidden_states.index_select(0, token_indices), expert_ids)
+        output = torch.zeros_like(hidden_states, dtype=top_k_weights.dtype)
+        return output.index_add_(0, token_indices, (rows * weights.unsqueeze(-1)).to(output.dtype)).to(
+            hidden_states.dtype
         )
-        sorted_ids, local_order = received_ids.sort(stable=True)
-        local_out = run_local(received.index_select(0, local_order), sorted_ids)
-        local_out = torch.empty_like(local_out).index_copy_(0, local_order, local_out)
-        rows = all_to_all_single(rows.new_empty(rows.shape), local_out, send_splits, recv_splits, group=ep_group)
 
-    weights = top_k_weights.T.reshape(-1).index_select(0, order)
+    target_ranks = expert_ids // local_num_experts
+    unique_keys, route_to_unique = torch.unique(
+        target_ranks * num_tokens + token_indices, sorted=True, return_inverse=True
+    )
+    unique_offsets = torch.searchsorted(unique_keys, num_tokens * ranks)
+    unique_tokens = unique_keys.remainder(num_tokens)
+    send_counts = torch.stack((route_offsets.diff(), unique_offsets.diff()), dim=1)
+    recv_counts = torch.empty_like(send_counts)
+    dist.all_to_all_single(recv_counts, send_counts, group=ep_group)
+    (send_route_splits, send_unique_splits), (recv_route_splits, recv_unique_splits) = torch.stack(
+        (send_counts.T, recv_counts.T)
+    ).tolist()
+
+    # Send each route's local expert and unique-row slot as one int64.
+    slots = route_to_unique - unique_offsets.index_select(0, target_ranks)
+    route_metadata = slots * local_num_experts + expert_ids.remainder(local_num_experts)
+    recv_routes = route_metadata.new_empty(sum(recv_route_splits))
+    dist.all_to_all_single(recv_routes, route_metadata, recv_route_splits, send_route_splits, group=ep_group)
+    recv_unique_counts = recv_counts[:, 1].contiguous()
+    source_offsets = torch.repeat_interleave(
+        recv_unique_counts.cumsum(0) - recv_unique_counts,
+        recv_counts[:, 0].contiguous(),
+        output_size=recv_routes.numel(),
+    )
+    recv_indices = recv_routes // local_num_experts + source_offsets
+    sorted_ids, local_order = recv_routes.remainder(local_num_experts).sort(stable=True)
+    recv_indices = recv_indices.index_select(0, local_order)
+
+    unique_rows = hidden_states.index_select(0, unique_tokens)
+    comm_stream = None
+    if run_shared is not None and hidden_states.is_cuda and dist.get_backend(ep_group) == "nccl":
+        comm_stream = _ep_comm_stream(hidden_states.device)
+    pre_dispatched: tuple[torch.Tensor, torch.Tensor] | None = None
+    if comm_stream is not None:
+        compute_stream = torch.cuda.current_stream(hidden_states.device)
+        with torch.no_grad():
+            weights_contig = weights.contiguous()
+            recv_weights_buf = weights_contig.new_empty(sum(recv_route_splits))
+            _all_to_all_single(
+                recv_weights_buf, weights_contig, recv_route_splits, send_route_splits, ep_group, comm_stream
+            )
+            recv_rows_buf = _all_to_all_rows(
+                unique_rows, recv_unique_splits, send_unique_splits, ep_group, fp8=fp8, comm_stream=comm_stream
+            )
+        run_shared()
+        with torch.no_grad():
+            compute_stream.wait_stream(comm_stream)
+            if fp8:
+                recv_rows_buf = _unpack_fp8_rows(recv_rows_buf, hidden_states.size(1), hidden_states.dtype)
+        pre_dispatched = (recv_rows_buf, recv_weights_buf)
+    received_unique, received_weights = _DispatchAllToAll.apply(
+        unique_rows,
+        weights,
+        send_unique_splits,
+        recv_unique_splits,
+        send_route_splits,
+        recv_route_splits,
+        ep_group,
+        fp8,
+        pre_dispatched,
+    )
+    if run_shared is not None and comm_stream is None:
+        run_shared()
+
+    local_out = run_local(received_unique.index_select(0, recv_indices), sorted_ids)
+    combined = _WeightedPreCombine.apply(
+        local_out, received_weights.index_select(0, local_order), recv_indices, received_unique.size(0)
+    )
+    returned = _CombineAllToAll.apply(combined, recv_unique_splits, send_unique_splits, ep_group, fp8)
     output = torch.zeros_like(hidden_states, dtype=top_k_weights.dtype)
-    return output.index_add_(0, token_indices, (rows * weights.unsqueeze(-1)).to(output.dtype)).to(hidden_states.dtype)
+    return output.index_add_(0, unique_tokens, returned.to(output.dtype)).to(hidden_states.dtype)
 
 
 def _expert_offsets(expert_ids: torch.Tensor, local_num_experts: int) -> torch.Tensor:
@@ -175,15 +435,21 @@ def _expert_offsets(expert_ids: torch.Tensor, local_num_experts: int) -> torch.T
 class _NativeRwkv7sExperts(torch.nn.Module):
     """Apply the native BF16 expert matrices received by this EP rank."""
 
-    def __init__(self, experts: Rwkv7sExperts, ep_group: dist.ProcessGroup) -> None:
+    def __init__(self, experts: Rwkv7sExperts, ep_group: dist.ProcessGroup | None, *, ep_all_to_all_fp8: bool) -> None:
         super().__init__()
         self.up_proj = experts.up_proj
         self.down_proj = experts.down_proj
         self.local_num_experts = self.up_proj.size(0)
         self.ep_group = ep_group
+        self.ep_all_to_all_fp8 = ep_all_to_all_fp8
 
     def forward(
-        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        *,
+        run_shared: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """Run routed BF16 expert MLPs and combine on the token rank."""
         return _dispatch_experts(
@@ -193,6 +459,8 @@ class _NativeRwkv7sExperts(torch.nn.Module):
             local_num_experts=self.local_num_experts,
             ep_group=self.ep_group,
             run_local=self._run_local,
+            fp8=self.ep_all_to_all_fp8,
+            run_shared=run_shared,
         )
 
     def _run_local(self, rows: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
@@ -219,12 +487,14 @@ class _TERwkv7sExperts(torch.nn.Module):
         down_precision: RWKV7SLowPrecisionMode,
         copy_weights: bool,
         ep_group: dist.ProcessGroup | None = None,
+        ep_all_to_all_fp8: bool = False,
     ) -> None:
         super().__init__()
         import transformer_engine.pytorch as te
 
         self.local_num_experts = experts.up_proj.size(0)
         self.ep_group = ep_group
+        self.ep_all_to_all_fp8 = ep_all_to_all_fp8
         self.up_precision = up_precision
         self.down_precision = down_precision
         options = dict(bias=False, params_dtype=torch.bfloat16, device=experts.up_proj.device)
@@ -251,7 +521,12 @@ class _TERwkv7sExperts(torch.nn.Module):
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing, unexpected, errors)
 
     def forward(
-        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        *,
+        run_shared: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """Run grouped ReLU-squared experts and combine their real routed rows."""
         return _dispatch_experts(
@@ -261,6 +536,8 @@ class _TERwkv7sExperts(torch.nn.Module):
             local_num_experts=self.local_num_experts,
             ep_group=self.ep_group,
             run_local=self._run_local,
+            fp8=self.ep_all_to_all_fp8,
+            run_shared=run_shared,
         )
 
     def _run_local(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
@@ -302,6 +579,7 @@ def _replace_with_te_projections(
     precision = model_config.low_precision_mode
     fp8_or_bf16: RWKV7SLowPrecisionMode = "bf16" if precision == "bf16" else "fp8"
     copy_weights = model_config.perform_initialization
+    ep_all_to_all_fp8 = model_config.resolved_ep_all_to_all_fp8()
 
     def _swap(parent: torch.nn.Module, attr: str) -> None:
         linear = getattr(parent, attr)
@@ -334,7 +612,83 @@ def _replace_with_te_projections(
             down_precision=fp8_or_bf16,
             copy_weights=copy_weights,
             ep_group=ep_group,
+            ep_all_to_all_fp8=ep_all_to_all_fp8,
         )
+
+
+def _rwkv7s_ep_feed_forward(
+    mlp: Rwkv7sFeedForward,
+    hidden_states: torch.Tensor,
+    feed_forward_shift: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    layer_norm: torch.nn.LayerNorm | None = None,
+    inference_metadata: tuple[torch.Tensor, torch.Tensor, int, object] | None = None,
+    input_ids: torch.LongTensor | None = None,
+    rosa_tokens: torch.LongTensor | None = None,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+
+    if hidden_states.ndim != 3:
+        from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sFeedForward
+
+        return cast(
+            tuple[torch.Tensor, torch.Tensor | None],
+            Rwkv7sFeedForward.forward(
+                mlp,
+                hidden_states,
+                feed_forward_shift=feed_forward_shift,
+                residual=residual,
+                layer_norm=layer_norm,
+                inference_metadata=inference_metadata,
+                input_ids=input_ids,
+                rosa_tokens=rosa_tokens,
+                **kwargs,
+            ),
+        )
+
+    # Mirror HF's training path so the shared MLP can run while dispatch is in flight.
+    flash_rwkv2 = load_flash_rwkv2()
+    cu_seqlens = kwargs.pop("cu_seq_lens_q", None)
+    normed = hidden_states.contiguous()
+    dtype = normed.dtype
+    shifted = flash_rwkv2.pretrain_cmix_tokenshift_bf16(
+        normed.squeeze(0) if cu_seqlens is not None else normed,
+        mlp.x_k.to(dtype).contiguous(),
+        initial_shift=feed_forward_shift.contiguous() if feed_forward_shift is not None else None,
+        cu_seqlens=cu_seqlens,
+        return_final_state=feed_forward_shift is not None,
+    )
+    mixed, state_out = shifted if feed_forward_shift is not None else (shifted, None)
+    normed_flat = normed.view(-1, normed.shape[-1])
+    flat = mixed.reshape(-1, normed.shape[-1])
+    _, topk_weights, topk_indices = mlp.gate(flat)
+
+    shared_out: torch.Tensor
+
+    def run_shared() -> None:
+        nonlocal shared_out
+        shared_out = mlp.shared_experts(flat.to(mlp.x_k.dtype)).to(dtype).contiguous()
+
+    routed_out = mlp.experts(flat, topk_indices, topk_weights, run_shared=run_shared).to(dtype).contiguous()
+    epilogue_kwargs = {"residual": None if residual is None else residual.contiguous().view(-1, normed.shape[-1])}
+    if input_ids is not None:
+        epilogue_kwargs.update(
+            normed=normed_flat,
+            input_ids=input_ids.reshape(-1).contiguous(),
+            s_emb=mlp.s_emb.weight.to(dtype).contiguous(),
+            s1=mlp.s1.to(dtype).contiguous(),
+            s2=mlp.s2.to(dtype).contiguous(),
+            s0=mlp.s0.to(dtype).contiguous(),
+        )
+    if rosa_tokens is not None:
+        epilogue_kwargs.update(
+            rosa_tokens=rosa_tokens.contiguous(),
+            rosa_emb=mlp.rosa_emb.weight.to(dtype).contiguous(),
+            rosa_proj=mlp.rosa_proj.weight.to(dtype).contiguous(),
+        )
+    output = flash_rwkv2.pretrain_cmix_deepembed_rosa_bf16(routed_out, shared_out, **epilogue_kwargs)
+    return output.view_as(hidden_states), state_out
 
 
 def _mask_labels(labels: torch.Tensor, loss_mask: torch.Tensor | None) -> torch.Tensor:
@@ -411,6 +765,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             _mark_rwkv7s_fp32_tensors(self.hf)
         if self.ep_size > 1:
             for layer in self.hf.model.layers:
+                layer.mlp.forward = MethodType(_rwkv7s_ep_feed_forward, layer.mlp)
                 for param in layer.mlp.experts.parameters():
                     param.allreduce = False
 
@@ -434,8 +789,11 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         if model_config.use_te_projections:
             _replace_with_te_projections(self.hf, model_config, self.ep_group)
         elif self.ep_group is not None:
+            ep_all_to_all_fp8 = model_config.resolved_ep_all_to_all_fp8()
             for layer in self.hf.model.layers:
-                layer.mlp.experts = _NativeRwkv7sExperts(layer.mlp.experts, self.ep_group)
+                layer.mlp.experts = _NativeRwkv7sExperts(
+                    layer.mlp.experts, self.ep_group, ep_all_to_all_fp8=ep_all_to_all_fp8
+                )
 
     def _data_parallel_group(self) -> dist.ProcessGroup | None:
         group = getattr(self.pg_collection, "dp", None)
