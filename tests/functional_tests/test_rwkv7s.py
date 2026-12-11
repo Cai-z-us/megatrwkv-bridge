@@ -562,7 +562,8 @@ def _expert_parallel_worker(rank, tmp_path, mode, backend):
 def _assert_bf16_expert_parallel_parity(reference, model, rank):
     tokens = torch.randint(model.hf.config.vocab_size, (1, 19 + 4 * rank), device="cuda")
     with torch.no_grad():
-        torch.testing.assert_close(model(tokens), reference(tokens), rtol=0, atol=0)
+        # Each destination rounds its pre-combined contribution to BF16 before returning it.
+        torch.testing.assert_close(model(tokens), reference(tokens), rtol=0.02, atol=0.05)
 
     full = reference.hf.model.layers[0].mlp.experts
     local = model.hf.model.layers[0].mlp.experts
