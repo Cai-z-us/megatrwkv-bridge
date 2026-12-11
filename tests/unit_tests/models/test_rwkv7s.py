@@ -3,7 +3,9 @@
 
 """RWKV-7S construction, strict FP32 preservation, conversion, SSO partition, and LoRA contracts."""
 
+import copy
 import json
+import math
 import runpy
 import sys
 from contextlib import nullcontext
@@ -22,6 +24,7 @@ from torch.utils.checkpoint import checkpoint
 
 pytest.importorskip("transformers.models.rwkv7s", reason="Requires transformers-rwkv RWKV-7S")
 
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import Float16Module
 from transformers import Rwkv7sConfig, Rwkv7sForCausalLM
 
@@ -39,7 +42,13 @@ from megatron.bridge.models.rwkv7s.modeling_rwkv7s import (
     _unpack_fp8_rows,
     _WeightedPreCombine,
 )
-from megatron.bridge.peft.rwkv7 import RWKV7SLoRA
+from megatron.bridge.peft.rwkv7 import (
+    HAVE_TE_GROUPED_LINEAR,
+    RWKV7SLoRA,
+    _RWKV7SGroupedLoRA,
+    merge_and_reset_lora_adapters,
+    stochastic_round_to_bf16,
+)
 from megatron.bridge.recipes.rwkv7s import (
     RWKV7SRouterBiasCallback,
     rwkv7s_8gpu_pro6000_config,
@@ -165,7 +174,11 @@ def test_expert_parallel_parameter_tags(hf_config, monkeypatch, use_te):
     ep = Mock(spec=torch.distributed.ProcessGroup)
     ep.size.return_value = 2
     ep.rank.return_value = 1
-    model = RWKV7SModelBuilder(cfg).build_model(Mock(ep=ep))
+    dp = Mock(spec=dist.ProcessGroup)
+    dp.rank.return_value = 3
+    edp = Mock(spec=dist.ProcessGroup)
+    edp.rank.return_value = 1
+    model = RWKV7SModelBuilder(cfg).build_model(ProcessGroupCollection(ep=ep, dp=dp, expt_dp=edp))
     routed_params = {name: param for name, param in model.named_parameters() if ".mlp.experts." in name}
     assert len(routed_params) == hf_config.num_hidden_layers * (4 if use_te else 2)
     assert all(not param.allreduce and rwkv7s_sso_param_group(name) == "sso" for name, param in routed_params.items())
@@ -176,6 +189,25 @@ def test_expert_parallel_parameter_tags(hf_config, monkeypatch, use_te):
         assert experts.ep_overlap_chunks == 2
         assert getattr(layer.mlp.gate.weight, "allreduce", True)
         assert getattr(layer.mlp.shared_experts.up_proj.weight, "allreduce", True)
+
+    RWKV7SLoRA(dim=4, expert_dim=4, train_router=True)(model)
+    sharded = model.sharded_state_dict()
+    for i, layer in enumerate(model.hf.model.layers):
+        prefix = f"hf.model.layers.{i}.mlp"
+        for projection in ("up_lora", "down_lora"):
+            for factor in ("lora_A", "lora_B"):
+                name = f"{prefix}.experts.{projection}.{factor}"
+                param = getattr(getattr(layer.mlp.experts, projection), factor)
+                assert not param.allreduce and param.requires_grad
+                assert sharded[name].key == name
+                assert sharded[name].global_shape == (hf_config.num_experts, *param.shape[1:])
+                assert sharded[name].global_offset == (2, 0, 0)
+                assert sharded[name].axis_fragmentations == (2, 1, 1)
+                assert sharded[name].replica_id == (0, 0, 1)
+        gate = sharded[f"{prefix}.gate.weight"]
+        assert gate.replica_id == (0, 0, 3)
+        assert gate.global_shape == layer.mlp.gate.weight.shape
+        assert gate.global_offset == (0, 0)
 
 
 def _check_expert_parallel_dispatch(rank, group, hf_config):
@@ -376,6 +408,10 @@ def _rwkv7s_ep_worker(rank, rendezvous, hf_config):
         for fp8_combine in (False, True):
             _check_fp8_collectives(rank, group, fp8_combine)
         _check_ep_feed_forward(group, hf_config)
+        singleton = [dist.new_group([peer]) for peer in range(group.size())][rank]
+        _check_ep_grouped_export(group, singleton, hf_config, use_te=False)
+        if HAVE_TE_GROUPED_LINEAR and torch.cuda.is_available():
+            _check_ep_grouped_export(group, singleton, hf_config, use_te=True)
     finally:
         dist.destroy_process_group()
 
@@ -383,6 +419,44 @@ def _rwkv7s_ep_worker(rank, rendezvous, hf_config):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo for CPU expert parallelism")
 def test_expert_parallel_collectives_and_feed_forward(hf_config, tmp_path):
     mp.spawn(_rwkv7s_ep_worker, args=(f"file://{tmp_path / 'ep_rendezvous'}", hf_config), nprocs=2)
+
+
+@torch.no_grad()
+def _check_ep_grouped_export(group, singleton, hf_config, *, use_te):
+    torch.manual_seed(89)
+    cfg = replace(_native_bf16_config(hf_config), use_te_projections=use_te)
+    cfg.expert_model_parallel_size = group.size()
+    cfg.use_cpu_initialization = True
+    groups = ProcessGroupCollection(ep=group, pp=singleton, tp=singleton, expt_tp=singleton)
+    model = RWKV7SModel(cfg, groups)
+    RWKV7SLoRA(dim=4, expert_dim=4, use_nora=True)(model)
+    adapter = model.hf.model.layers[0].mlp.experts.up_lora
+    initial = [torch.empty_like(adapter.lora_A) for _ in range(group.size())]
+    dist.all_gather(initial, adapter.lora_A, group=group)
+    assert not torch.equal(initial[0], initial[1])
+    _fill_lora_b(model)
+    bridge = AutoBridge.from_hf_config(hf_config)
+    tasks = RWKV7SBridge().build_conversion_tasks(hf_config, [model])
+    merged = dict(bridge.export_hf_weights([model], show_progress=False, conversion_tasks=tasks))
+    unmerged = dict(
+        bridge.export_hf_weights([model], show_progress=False, conversion_tasks=tasks, merge_adapter_weights=False)
+    )
+    for i, layer in enumerate(model.hf.model.layers):
+        experts = layer.mlp.experts
+        for name in ("up", "down"):
+            key = f"model.layers.{i}.mlp.experts.{name}_proj"
+            w = getattr(experts, f"{name}_proj")
+            if use_te:
+                w = torch.stack([getattr(w, f"weight{j}") for j in range(experts.local_num_experts)])
+            local_merged = (w.float() + getattr(experts, f"{name}_lora").delta_weight()).to(w.dtype)
+            for exported, local in ((merged, local_merged), (unmerged, w)):
+                shards = [torch.empty_like(local) for _ in range(group.size())]
+                dist.all_gather(shards, local, group=group)
+                torch.testing.assert_close(exported[key], torch.cat(shards), rtol=0, atol=0)
+    merge_and_reset_lora_adapters(model, seed=123)
+    reset = [torch.empty_like(adapter.lora_A) for _ in range(group.size())]
+    dist.all_gather(reset, adapter.lora_A, group=group)
+    assert not torch.equal(reset[0], reset[1])
 
 
 def _rwkv7s_hierarchical_ep_worker(rank, rendezvous, hf_config):
@@ -621,6 +695,10 @@ def test_lora_fused_spec_and_merge(hf_config, use_nora):
     assert len(trainable) == 24
     assert all("lora_A" in name or "lora_B" in name for name in trainable)
     assert peft.params_to_save == trainable
+    for block in model.hf.model.layers:
+        assert getattr(block.mlp.experts, "up_lora", None) is None
+        assert getattr(block.mlp.experts, "down_lora", None) is None
+        assert not block.mlp.gate.weight.requires_grad
 
     layer = model.hf.model.layers[0].linear_attn.r_proj
     _, a, b, scale, nora = flash_rwkv2_linear_spec(layer)
@@ -638,6 +716,263 @@ def test_lora_fused_spec_and_merge(hf_config, use_nora):
     model.merge_lora()
     assert all("lora_" not in name for name, _ in model.named_parameters())
     torch.testing.assert_close(model.hf.model.layers[0].linear_attn.r_proj(x), unmerged, rtol=0.05, atol=0.05)
+
+
+@torch.no_grad()
+def _fill_lora_b(model, *, std=0.015):
+    for name, param in model.named_parameters():
+        if "lora_B" in name:
+            param.normal_(std=std)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "field"), [({"expert_dim": -1}, "expert_dim"), ({"expert_dim": 2, "expert_alpha": 0}, "expert_alpha")]
+)
+def test_grouped_lora_config_validation(kwargs, field):
+    with pytest.raises(ValueError, match=field):
+        RWKV7SLoRA(**kwargs)
+
+
+@pytest.mark.parametrize("use_nora", [False, True])
+@pytest.mark.parametrize("train_router", [False, True])
+def test_grouped_lora_training(hf_config, caplog, use_nora, train_router):
+    torch.manual_seed(41)
+    model = RWKV7SModel(_native_bf16_config(hf_config), None)
+    block = model.hf.model.layers[0]
+    rows = torch.randn(16, hf_config.hidden_size, dtype=torch.bfloat16)
+
+    def forward():
+        _, weights, indices = block.mlp.gate(rows)
+        return block.linear_attn.r_proj(rows), block.mlp.experts(rows, indices, weights)
+
+    original = forward()
+    peft = RWKV7SLoRA(dim=4, alpha=8, expert_dim=3, expert_alpha=6, use_nora=use_nora, train_router=train_router)
+    peft(model)
+    assert "No modules matched" not in caplog.text
+    torch.testing.assert_close(forward(), original, rtol=0, atol=0)
+    gate = block.mlp.gate
+    assert gate.weight.requires_grad is train_router and gate.weight.dtype == torch.float32
+    assert not gate.e_score_correction_bias.requires_grad
+    peft.set_params_to_save(model)
+    assert ("hf.model.layers.0.mlp.gate.weight" in peft.params_to_save) is train_router
+    experts = block.mlp.experts
+    assert not experts.up_proj.requires_grad and not experts.down_proj.requires_grad
+    _fill_lora_b(model)
+    with peft.disable_adapter(model):
+        torch.testing.assert_close(forward(), original, rtol=0, atol=0)
+
+    sum(t.float().square().mean() for t in forward()).backward()
+    dense = block.linear_attn.r_proj
+    parameters = [dense.lora_A["default"].weight, dense.lora_B["default"].weight]
+    if train_router:
+        parameters.append(gate.weight)
+    else:
+        assert gate.weight.grad is None
+    for adapter in (experts.up_lora, experts.down_lora):
+        parameters.extend((adapter.lora_A, adapter.lora_B))
+        offsets = torch.tensor([0, adapter.in_features, adapter.in_features * adapter.out_features - 1])
+        delta = adapter.delta_weight()
+        torch.testing.assert_close(adapter.sample_delta(offsets), delta.flatten(1)[:, offsets])
+        torch.testing.assert_close(adapter.delta_weight(1), delta[1])
+    for param in parameters:
+        assert param.grad is not None and param.grad.isfinite().all() and param.grad.count_nonzero() > 0
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or not hasattr(torch, "_grouped_mm"), reason="Requires CUDA grouped GEMM"
+            ),
+        ),
+    ],
+)
+def test_grouped_lora_backward_with_empty_experts(device):
+    adapter = _RWKV7SGroupedLoRA(
+        3, in_features=5, out_features=7, dim=3, alpha=3, use_nora=True, device=torch.device(device)
+    )
+    rows = torch.randn(4, 5, device=device, dtype=torch.bfloat16, requires_grad=True)
+    offsets = torch.tensor([0, 2, 2, 4], device=device)
+    assert adapter(rows, offsets=offsets).count_nonzero() == 0
+    _fill_lora_b(adapter)
+    out = adapter(rows, offsets=offsets)
+    expected = torch.cat(
+        [
+            F.linear(F.linear(rows[start:end], adapter.effective_a()[i].to(rows.dtype)), adapter.lora_B[i])
+            for i, start, end in ((0, 0, 2), (2, 2, 4))
+        ]
+    )
+    torch.testing.assert_close(out, expected, rtol=0.016, atol=0.00025)
+    torch.testing.assert_close(out, adapter(rows, splits=[2, 0, 2]), rtol=0, atol=0)
+    out.sum().backward()
+    for grad in (rows.grad, adapter.lora_A.grad, adapter.lora_B.grad):
+        assert grad.isfinite().all() and grad.count_nonzero() > 0
+    assert not adapter.lora_A.grad[1].count_nonzero() and not adapter.lora_B.grad[1].count_nonzero()
+    adapter.zero_grad()
+    adapter(rows[:0], splits=[0, 0, 0]).sum().backward()
+    for param in adapter.parameters():
+        assert param.grad is not None and not param.grad.count_nonzero()
+
+
+def test_stochastic_bf16_rounding_expected_value_and_seed():
+    values = torch.tensor([1.0 + 1e-4, -1.0 - 1e-4, 0.25 + 3e-5, -0.25 + 3e-5])
+    samples = values.expand(1 << 18, -1)
+    rounded = stochastic_round_to_bf16(samples, torch.Generator().manual_seed(71))
+    assert torch.equal(rounded, stochastic_round_to_bf16(samples, torch.Generator().manual_seed(71)))
+    torch.testing.assert_close(rounded.float().mean(dim=0), values, rtol=0, atol=6e-6)
+    # Include a signaling NaN with its entire payload in the discarded bits.
+    specials = torch.tensor([0, -(1 << 31), 0x7F800001, 0x7F800000, -0x800000, 0x7F7FFFFF], dtype=torch.int32)
+    rounded = stochastic_round_to_bf16(specials.view(torch.float32)).float()
+    expected = torch.tensor([0.0, -0.0, math.nan, math.inf, -math.inf, torch.finfo(torch.bfloat16).max])
+    torch.testing.assert_close(rounded, expected, rtol=0, atol=0, equal_nan=True)
+    assert rounded[1].signbit()
+    assert stochastic_round_to_bf16(torch.tensor(1.0)).item() == 1.0
+
+
+@pytest.mark.parametrize("stochastic_rounding", [False, True])
+def test_grouped_lora_merge_and_reset(hf_config, stochastic_rounding):
+    torch.manual_seed(93)
+    model = RWKV7SModel(_native_bf16_config(hf_config), None)
+    peft = RWKV7SLoRA(dim=4, expert_dim=4, use_nora=True, train_router=True)
+    peft(model)
+    _fill_lora_b(model)
+    twin = copy.deepcopy(model) if stochastic_rounding else None
+    block = model.hf.model.layers[0]
+    dense, experts, gate = block.linear_attn.r_proj, block.mlp.experts, block.mlp.gate
+    before_a = {name: param.detach().clone() for name, param in model.named_parameters() if "lora_A" in name}
+    before_gate = (gate.weight.detach().clone(), gate.e_score_correction_bias.clone())
+    rows = torch.randn(12, hf_config.hidden_size, dtype=torch.bfloat16)
+
+    def forward():
+        _, weights, indices = gate(rows)
+        with torch.no_grad():
+            return dense(rows), experts(rows, indices, weights)
+
+    before = forward()
+    reset, stats = peft.merge_and_reset_lora_adapters([model], stochastic_rounding=stochastic_rounding, seed=131)
+    assert {id(param) for param in reset} == {id(param) for name, param in model.named_parameters() if "lora_" in name}
+    for name, param in model.named_parameters():
+        if "lora_A" in name:
+            assert not torch.equal(param, before_a[name])
+        elif "lora_B" in name:
+            assert not param.count_nonzero()
+    torch.testing.assert_close((gate.weight, gate.e_score_correction_bias), before_gate, rtol=0, atol=0)
+    assert stats["num_dense_merged"] == 6 * hf_config.num_hidden_layers
+    assert stats["num_expert_modules_merged"] == hf_config.num_hidden_layers
+    assert all(math.isfinite(value) and value > 0 for value in stats.values())
+    if twin is None:
+        torch.testing.assert_close(forward(), before, rtol=0.035, atol=0.008)
+    else:
+        _, other_stats = merge_and_reset_lora_adapters(twin, seed=131)
+        assert stats == other_stats
+        torch.testing.assert_close(model.state_dict(), twin.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("use_te", [False, True])
+@torch.no_grad()
+def test_grouped_lora_merged_hf_export(hf_config, tmp_path, use_te):
+    from safetensors.torch import load_file
+
+    from megatron.bridge.training.model_load_save import temporary_distributed_context
+
+    if use_te:
+        pytest.importorskip("transformer_engine.pytorch")
+        if not torch.cuda.is_available():
+            pytest.skip("Transformer Engine module construction requires CUDA")
+    torch.manual_seed(97)
+    config = replace(_native_bf16_config(hf_config), use_te_projections=use_te)
+    model = RWKV7SModel(config, None)
+    RWKV7SLoRA(dim=4, alpha=8, expert_dim=4, expert_alpha=8, use_nora=True)(model)
+    _fill_lora_b(model)
+    bridge = AutoBridge.from_hf_config(hf_config)
+    with temporary_distributed_context():
+        merged = dict(bridge.export_hf_weights([model], show_progress=False, cpu=True))
+        unmerged = dict(bridge.export_hf_weights([model], show_progress=False, cpu=True, merge_adapter_weights=False))
+        bridge.save_hf_pretrained([model], tmp_path, show_progress=False)
+        bridge.save_hf_weights([model], tmp_path / "base", show_progress=False, merge_adapter_weights=False)
+    torch.testing.assert_close(load_file(tmp_path / "model.safetensors"), merged, rtol=0, atol=0)
+    torch.testing.assert_close(load_file(tmp_path / "base/model.safetensors"), unmerged, rtol=0, atol=0)
+    assert (tmp_path / "config.json").is_file()
+    fresh = Rwkv7sForCausalLM(hf_config)
+    assert fresh.state_dict().keys() == merged.keys() == unmerged.keys()
+    fresh.load_state_dict(merged, strict=True, assign=True)
+    for i, layer in enumerate(model.hf.model.layers):
+        prefix = f"model.layers.{i}"
+        experts = layer.mlp.experts
+        for name in ("up", "down"):
+            key = f"{prefix}.mlp.experts.{name}_proj"
+            base = getattr(experts, f"{name}_proj")
+            if use_te:
+                base = torch.stack([getattr(base, f"weight{j}") for j in range(experts.local_num_experts)])
+            delta = getattr(experts, f"{name}_lora").delta_weight()
+            torch.testing.assert_close(unmerged[key], base, rtol=0, atol=0)
+            torch.testing.assert_close(merged[key], (base.float() + delta).to(base.dtype), rtol=0, atol=0)
+        dense = layer.linear_attn.r_proj
+        a, b = dense.lora_A["default"].weight.float(), dense.lora_B["default"].weight.float()
+        delta = (b @ (a / (a.norm(dim=0, keepdim=True) + 1e-6))) * dense.scaling["default"]
+        key = f"{prefix}.linear_attn.r_proj.weight"
+        torch.testing.assert_close(unmerged[key], dense.weight, rtol=0, atol=0)
+        torch.testing.assert_close(merged[key], (dense.weight.float() + delta).to(dense.weight.dtype), rtol=0, atol=0)
+
+    if use_te:
+        # TE also accepts packed base weights in native checkpoints alongside the factors.
+        state = model.state_dict()
+        for key, weight in unmerged.items():
+            if key.endswith((".mlp.experts.up_proj", ".mlp.experts.down_proj")):
+                for j in range(weight.size(0)):
+                    del state[f"hf.{key}.weight{j}"]
+                state[f"hf.{key}"] = weight
+        model.load_state_dict(state, strict=True)
+
+    merge_and_reset_lora_adapters(model, stochastic_rounding=False)
+    with temporary_distributed_context():
+        reset = dict(bridge.export_hf_weights([model], show_progress=False, cpu=True, merge_adapter_weights=False))
+    torch.testing.assert_close(reset, merged, rtol=0, atol=0)
+
+    _fill_lora_b(model)
+    with temporary_distributed_context():
+        expected_after_merge = dict(bridge.export_hf_weights([model], show_progress=False, cpu=True))
+    model.merge_lora()
+    assert all("lora_" not in name for name, _ in model.named_parameters())
+    with temporary_distributed_context():
+        merged_in_place = dict(bridge.export_hf_weights([model], show_progress=False, cpu=True))
+    for key, expected_weight in expected_after_merge.items():
+        if ".mlp.experts." in key:
+            torch.testing.assert_close(merged_in_place[key], expected_weight, rtol=0, atol=0)
+        else:
+            # PEFT's Linear.merge() casts delta to BF16 before adding (1 BF16 ULP vs FP32 accumulate).
+            torch.testing.assert_close(merged_in_place[key], expected_weight, rtol=0.02, atol=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="RWKV-7S model forward requires CUDA")
+@pytest.mark.parametrize("use_te", [False, True])
+@torch.no_grad()
+def test_grouped_lora_exported_hf_logits(hf_config, use_te):
+    pytest.importorskip("flashrwkv2")
+    from megatron.bridge.training.model_load_save import temporary_distributed_context
+
+    if use_te:
+        pytest.importorskip("transformer_engine.pytorch")
+    torch.manual_seed(53)
+    config = replace(_native_bf16_config(hf_config), use_te_projections=use_te)
+    model = RWKV7SModel(config, None).cuda().train()
+    tokens = torch.tensor([[14, 8, 58, 45, 39, 22, 3, 101]], device="cuda")
+    base = model.hf(input_ids=tokens, use_cache=False).logits
+    RWKV7SLoRA(dim=4, expert_dim=4, train_router=True)(model)
+    torch.testing.assert_close(model.hf(input_ids=tokens, use_cache=False).logits, base, rtol=0, atol=0)
+    _fill_lora_b(model)
+    with temporary_distributed_context():
+        exported = dict(AutoBridge.from_hf_config(hf_config).export_hf_weights([model], show_progress=False, cpu=True))
+    fresh = Rwkv7sForCausalLM(hf_config)
+    fresh.load_state_dict(exported, strict=True, assign=True)
+    fresh.cuda().train()
+    adapted = model.hf(input_ids=tokens, use_cache=False).logits
+    restored = fresh(input_ids=tokens, use_cache=False).logits
+    # The fused TimeMix rounds the low-rank path and the base projection separately.
+    assert (restored - adapted).float().norm() / adapted.float().norm() < 0.035
 
 
 @pytest.mark.parametrize("use_nora", [False, True])

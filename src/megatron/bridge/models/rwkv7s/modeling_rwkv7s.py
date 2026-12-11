@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
     from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts, Rwkv7sFeedForward
 
+    from megatron.bridge.peft.rwkv7 import _RWKV7SGroupedLoRA
+
 try:
     from transformer_engine.pytorch import Linear as _TELinearBase
 except ImportError:
@@ -707,6 +709,8 @@ class _Rwkv7sEPExperts(torch.nn.Module):
         self.intra_group = intra_group
         self.inter_group = inter_group
         self.ep_overlap_chunks = ep_overlap_chunks
+        self.up_lora: _RWKV7SGroupedLoRA | None = None
+        self.down_lora: _RWKV7SGroupedLoRA | None = None
 
     def forward(
         self,
@@ -822,16 +826,28 @@ class _NativeRwkv7sExperts(_Rwkv7sEPExperts):
         self.local_num_experts = self.up_proj.size(0)
 
     def _run_local(self, rows: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
-        boundaries = _expert_offsets(expert_ids, self.local_num_experts).tolist()
-        outputs = [
-            F.linear(F.linear(rows[start:end], self.up_proj[i]).relu().square(), self.down_proj[i])
-            for i, (start, end) in enumerate(zip(boundaries, boundaries[1:]))
-            if start != end
-        ]
+        offsets = _expert_offsets(expert_ids, self.local_num_experts)
+        boundaries = offsets.tolist()
+        slices = [(i, start, end) for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])) if start != end]
         # Preserve the gradient edge to the dispatch and both parameters on empty ranks.
-        if not outputs:
-            return F.linear(F.linear(rows, self.up_proj[0]).relu().square(), self.down_proj[0])
-        return torch.cat(outputs)
+        if not slices:
+            slices = [(0, 0, 0)]
+        if self.up_lora is None and self.down_lora is None:
+            return torch.cat(
+                [
+                    F.linear(F.linear(rows[start:end], self.up_proj[i]).relu().square(), self.down_proj[i])
+                    for i, start, end in slices
+                ]
+            )
+
+        up = torch.cat([F.linear(rows[start:end], self.up_proj[i]) for i, start, end in slices])
+        if self.up_lora is not None:
+            up = up + self.up_lora(rows, offsets=offsets)
+        activated = up.relu().square()
+        down = torch.cat([F.linear(activated[start:end], self.down_proj[i]) for i, start, end in slices])
+        if self.down_lora is not None:
+            down = down + self.down_lora(activated, offsets=offsets)
+        return down
 
 
 class _TERwkv7sExperts(_Rwkv7sEPExperts):
@@ -912,9 +928,13 @@ class _TERwkv7sExperts(_Rwkv7sEPExperts):
 
         with te.autocast(enabled=up_recipe is not None, recipe=up_recipe):
             up = self.up_proj(routed, splits)
+        if self.up_lora is not None:
+            up = up + self.up_lora(routed, splits=splits)
         activated = up.relu().square()
         with te.autocast(enabled=down_recipe is not None, recipe=down_recipe):
             down = self.down_proj(activated, splits)
+        if self.down_lora is not None:
+            down = down + self.down_lora(activated, splits=splits)
 
         return down.index_select(0, real_rows) if padded_rows != num_routes else down
 
@@ -1261,6 +1281,24 @@ class RWKV7SModel(_RWKV7ReplicaBase):
                 self._router_expert_counts[idx] = counts if prev is None else prev + counts
 
             layer.mlp.gate.register_forward_hook(_record_load)
+
+    @torch.no_grad()
+    def merge_lora(self) -> None:
+        """Merge dense and grouped expert LoRA/NoRA adapters into base weights."""
+        from megatron.bridge.peft.rwkv7 import _expert_weight, _RWKV7SGroupedLoRA
+
+        super().merge_lora()
+        for layer in self.hf.model.layers:
+            experts = layer.mlp.experts
+            for name in ("up", "down"):
+                lora = getattr(experts, f"{name}_lora", None)
+                if not isinstance(lora, _RWKV7SGroupedLoRA):
+                    continue
+                projection = getattr(experts, f"{name}_proj")
+                for i in range(lora.local_num_experts):
+                    weight = _expert_weight(projection, i)
+                    weight.copy_((weight.float() + lora.delta_weight(i)).to(weight.dtype))
+                setattr(experts, f"{name}_lora", None)
 
     @torch.no_grad()
     def update_router_bias(self, dp_group: dist.ProcessGroup | None = None, *, apply_update: bool = True) -> None:

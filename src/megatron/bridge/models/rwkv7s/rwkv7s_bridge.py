@@ -3,16 +3,30 @@
 
 """HF config and lossless replicated weight mapping for RWKV-7S."""
 
+from collections.abc import Iterable
+from copy import copy
+from dataclasses import replace
+
 import torch
+from torch.distributed.tensor import DTensor
 from transformers import PretrainedConfig
 
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.conversion.model_bridge import (
+    HFPreTrained,
+    HFSourcedWeightTuple,
+    HFWeightTuple,
+    MegatronModel,
+    MegatronModelBridge,
+    WeightConversionTask,
+)
 from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec, ReplicatedMapping
+from megatron.bridge.models.conversion.utils import unwrap_model
 from megatron.bridge.models.rwkv7.rwkv7_bridge import RWKV7Bridge
 from megatron.bridge.models.rwkv7s.modeling_rwkv7s import RWKV7SModel
 from megatron.bridge.models.rwkv7s.rwkv7s_config import RWKV7SModelConfig
 from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.peft.rwkv7 import _lora_delta_weight, _RWKV7SGroupedLoRA
 from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 
 
@@ -36,6 +50,8 @@ _RWKV7S_MLP_PARAMS = (
 class _ReplicatedExpertMapping(ReplicatedMapping):
     """Map local expert weights to the packed HF bank, with replication over ETP."""
 
+    export_adapter: _RWKV7SGroupedLoRA | None = None
+
     @property
     def is_expert(self) -> bool:
         """Use the expert process groups for both expert layouts."""
@@ -52,6 +68,34 @@ class _ReplicatedExpertMapping(ReplicatedMapping):
         if self.is_grouped_export:
             weights = weights[extract_expert_number_from_param(self.megatron_param)]
         return super().hf_to_megatron(weights, megatron_module)
+
+    def megatron_to_hf(
+        self, megatron_weights: torch.Tensor | None, megatron_module: torch.nn.Module | None
+    ) -> dict[str, torch.Tensor]:
+        """Merge the local expert slice before the existing EP gather."""
+        adapter = self.export_adapter
+        if adapter is not None and megatron_weights is not None:
+            a, b = adapter.lora_A, adapter.lora_B
+            if isinstance(a, DTensor):
+                from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
+                    uneven_dtensor_to_full_tensor,
+                )
+
+                a, b = uneven_dtensor_to_full_tensor(a), uneven_dtensor_to_full_tensor(b)
+
+            def merge(weight: torch.Tensor, index: int) -> torch.Tensor:
+                delta = _lora_delta_weight(a[index], b[index], use_nora=adapter.use_nora, scaling=adapter.scaling)
+                return (weight.float() + delta).to(weight.dtype)
+
+            if self.is_grouped_export:
+                index = extract_expert_number_from_param(self.megatron_param)
+                megatron_weights = merge(megatron_weights, index)
+            else:
+                merged = torch.empty_like(megatron_weights)
+                for index in range(adapter.local_num_experts):
+                    merged[index] = merge(megatron_weights[index], index)
+                megatron_weights = merged
+        return super().megatron_to_hf(megatron_weights, megatron_module)
 
     def gather_from_ep_ranks(
         self,
@@ -76,6 +120,53 @@ class RWKV7SBridge(RWKV7Bridge):
     """Bridge the RWKV-7S architecture provided by transformers-rwkv."""
 
     MODEL_CONFIG_CLASS = RWKV7SModelConfig
+
+    def _is_adapter_param_name(self, param_name: str) -> bool:
+        return super()._is_adapter_param_name(param_name) or param_name.endswith(
+            (".up_lora.lora_A", ".up_lora.lora_B", ".down_lora.lora_A", ".down_lora.lora_B")
+        )
+
+    def _stream_weight_events_megatron_to_hf(
+        self,
+        megatron_model: MegatronModel | list[MegatronModel],
+        hf_pretrained: HFPreTrained,
+        cpu: bool = True,
+        show_progress: bool = True,
+        conversion_tasks: list[WeightConversionTask] | None = None,
+        merge_adapter_weights: bool = True,
+        weight_dtype: torch.dtype | None = None,
+        with_megatron_names: bool = False,
+        current_pp_stage_only: bool = False,
+    ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple | None]:
+        if merge_adapter_weights:
+            models = unwrap_model(megatron_model if isinstance(megatron_model, list) else [megatron_model])
+            if conversion_tasks is None:
+                conversion_tasks = self.build_conversion_tasks(hf_pretrained, models, weight_dtype=weight_dtype)
+                weight_dtype = None
+            tasks = []
+            for task in conversion_tasks:
+                if isinstance(task.mapping, _ReplicatedExpertMapping) and task.vp_stage is not None:
+                    prefix, _, projection = task.param_name.rpartition(".experts.")
+                    experts = models[task.vp_stage].get_submodule(f"{prefix}.experts")
+                    adapter = getattr(experts, f"{projection.split('_', 1)[0]}_lora", None)
+                    if adapter is not None:
+                        # Leave caller-supplied conversion tasks reusable for unmerged export.
+                        mapping = copy(task.mapping)
+                        mapping.export_adapter = adapter
+                        task = replace(task, mapping=mapping)
+                tasks.append(task)
+            conversion_tasks = tasks
+        return super()._stream_weight_events_megatron_to_hf(
+            megatron_model,
+            hf_pretrained,
+            cpu=cpu,
+            show_progress=show_progress,
+            conversion_tasks=conversion_tasks,
+            merge_adapter_weights=merge_adapter_weights,
+            weight_dtype=weight_dtype,
+            with_megatron_names=with_megatron_names,
+            current_pp_stage_only=current_pp_stage_only,
+        )
 
     def hf_config_to_model_config(self, hf_config: PretrainedConfig) -> RWKV7SModelConfig:
         """Preserve all RWKV-7S architecture fields and configure BF16 training."""
