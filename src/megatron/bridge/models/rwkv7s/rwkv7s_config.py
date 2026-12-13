@@ -4,12 +4,23 @@
 """Builder configuration for the transformers-rwkv RWKV-7S implementation."""
 
 from dataclasses import dataclass
+from functools import cache
 from typing import Any, ClassVar, Literal
 
+import torch
+
 from megatron.bridge.models.rwkv7.rwkv7_config import RWKV7ModelConfig
+from megatron.bridge.utils.import_utils import safe_import_from
 
 
-RWKV7SLowPrecisionMode = Literal["bf16", "fp8", "nvfp4_mixed"]
+RWKV7SLowPrecisionMode = Literal["bf16", "fp8", "nvfp4_mixed", "nvfp4_all"]
+
+
+@cache
+def _flashinfer_op(name: str) -> Any:
+    module = "flashinfer.gemm" if name == "group_gemm_nvfp4_nt_groupwise" else "flashinfer"
+    op, available = safe_import_from(module, name)
+    return op if available else None
 
 
 @dataclass(kw_only=True)
@@ -29,9 +40,19 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     use_te_projections: bool = True
     """Use Transformer Engine for TimeMix r/k/v/o and shared and routed expert projections."""
     low_precision_mode: RWKV7SLowPrecisionMode = "nvfp4_mixed"
-    """Compute precision for TE projections; weights are stored in BF16."""
+    """Use BF16 masters. Mixed NVFP4 targets interior routed up projections only."""
     low_precision_edge_layers: int = 1
     """Keep this many layers at each end in FP8 in nvfp4_mixed mode."""
+    use_flashinfer_grouped_experts: bool | None = None
+    """Automatically select FlashInfer grouped NVFP4 on SM12x when unset."""
+    prepack_frozen_weights: bool = False
+    """Keep execution copies of frozen NVFP4 projections for forward and dgrad."""
+    shard_frozen_bf16_master: bool = False
+    """Partition frozen master rows across DP ranks, including expert banks at EP=1."""
+    checkpoint_strategy: Literal["all", "selective", "none"] = "all"
+    """Use checkpoint_layers, checkpoint just the MLP, or skip outer checkpoints."""
+    wkv_checkpoint_interval: int = 16
+    """Number of tokens between saved WKV boundaries."""
     ep_all_to_all_fp8: bool | None = None
     """Use FP8 for EP dispatch forward and combine backward. None follows projection precision."""
     ep_all_to_all_fp8_combine: bool | None = None
@@ -46,8 +67,20 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
 
     def validate_low_precision(self) -> None:
         """Validate the model-specific precision settings and enable their TE projections."""
-        if self.low_precision_mode not in ("bf16", "fp8", "nvfp4_mixed"):
+        if self.low_precision_mode not in ("bf16", "fp8", "nvfp4_mixed", "nvfp4_all"):
             raise ValueError(f"Unsupported RWKV-7S low_precision_mode: {self.low_precision_mode!r}.")
+        if self.use_flashinfer_grouped_experts is not None and type(self.use_flashinfer_grouped_experts) is not bool:
+            raise ValueError("use_flashinfer_grouped_experts must be a bool or None.")
+        if type(self.prepack_frozen_weights) is not bool:
+            raise ValueError("prepack_frozen_weights must be a bool.")
+        if type(self.shard_frozen_bf16_master) is not bool:
+            raise ValueError("shard_frozen_bf16_master must be a bool.")
+        if self.shard_frozen_bf16_master and not self.prepack_frozen_weights:
+            raise ValueError("shard_frozen_bf16_master requires prepack_frozen_weights.")
+        if self.checkpoint_strategy not in ("all", "selective", "none"):
+            raise ValueError("checkpoint_strategy must be 'all', 'selective', or 'none'.")
+        if type(self.wkv_checkpoint_interval) is not int or self.wkv_checkpoint_interval not in (16, 32, 64, 128):
+            raise ValueError("wkv_checkpoint_interval must be 16, 32, 64, or 128.")
         if type(self.low_precision_edge_layers) is not int or self.low_precision_edge_layers < 0:
             raise ValueError("low_precision_edge_layers must be a nonnegative integer.")
         if self.ep_all_to_all_fp8 is not None and type(self.ep_all_to_all_fp8) is not bool:
@@ -61,6 +94,18 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
             raise ValueError("ep_overlap_chunks must be a positive integer.")
         if self.low_precision_mode != "bf16":
             self.use_te_projections = True
+
+    def resolved_use_flashinfer_grouped_experts(self, device: torch.device | None = None) -> bool:
+        """Resolve automatic grouped expert selection on the execution device."""
+        if self.use_flashinfer_grouped_experts is not None:
+            return self.use_flashinfer_grouped_experts
+        return (
+            self.low_precision_mode in ("nvfp4_mixed", "nvfp4_all")
+            and (device is None or device.type == "cuda")
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(device) >= (12, 0)
+            and _flashinfer_op("group_gemm_nvfp4_nt_groupwise") is not None
+        )
 
     def resolved_ep_all_to_all_fp8(self) -> bool:
         """Resolve the wire precision from the explicit override or projection settings."""
