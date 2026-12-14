@@ -32,13 +32,17 @@ class _RWKV7ReplicaBase(MegatronModule):
         self.infctx_chunk_size = model_config.infctx_chunk_size
         self.detach_infctx_state = model_config.detach_infctx_state
         self.checkpoint_infctx = model_config.checkpoint_infctx
-        if model_config.checkpoint_layers:
-            self.hf.activation_checkpointing_enable(
-                activation_checkpointing_kwargs={"use_reentrant": False, **(checkpointing_kwargs or {})}
-            )
-        if model_config.checkpoint_tmix:
+        strategy = getattr(model_config, "checkpoint_strategy", None)
+        options = {"use_reentrant": False, **(checkpointing_kwargs or {})}
+        if strategy in (None, "all") and model_config.checkpoint_layers:
+            self.hf.activation_checkpointing_enable(activation_checkpointing_kwargs=options)
+        elif strategy == "selective":
             for layer in self.hf.model.layers:
-                layer.linear_attn.forward = partial(checkpoint, layer.linear_attn.forward, use_reentrant=False)
+                layer.mlp.forward = partial(checkpoint, layer.mlp.forward, **options)
+        if model_config.checkpoint_tmix:
+            tmix_options = options if strategy is not None else {"use_reentrant": False}
+            for layer in self.hf.model.layers:
+                layer.linear_attn.forward = partial(checkpoint, layer.linear_attn.forward, **tmix_options)
         self.pg_collection = pg_collection
         self.pre_process = self.post_process = True
         self.share_embeddings_and_output_weights = share_embeddings_and_output_weights
@@ -55,11 +59,18 @@ class _RWKV7ReplicaBase(MegatronModule):
         """
         from peft.tuners.lora.layer import Linear
 
+        from megatron.bridge.peft.rwkv7 import _RWKV7LoRALinear
+
         for module in list(self.hf.modules()):
             for name, child in list(module.named_children()):
                 if isinstance(child, Linear):
-                    child.merge()
-                    setattr(module, name, child.get_base_layer())
+                    base = child.get_base_layer()
+                    merge_delta = getattr(base, "merge_delta_and_refresh", None)
+                    if merge_delta is None or not isinstance(child, _RWKV7LoRALinear):
+                        child.merge()
+                    elif not child.merged:
+                        merge_delta(child.delta_weight(), torch.Tensor.add_)
+                    setattr(module, name, base)
 
     def _head_loss(self, hidden: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec, load_flash_rwkv2

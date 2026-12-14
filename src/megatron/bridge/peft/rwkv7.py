@@ -4,12 +4,15 @@
 """Bridge-managed LoRA using the layer API consumed by FlashRWKV2."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import accumulate
+from typing import Any, cast
 from zlib import crc32
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from megatron.core.utils import get_pg_rank, get_pg_size, unwrap_model
 from peft.tuners.lora.config import LoraConfig
@@ -24,11 +27,134 @@ from megatron.bridge.utils.import_utils import safe_import_from
 TELinear, HAVE_TE_LINEAR = safe_import_from("transformer_engine.pytorch", "Linear")
 TEGroupedLinear, HAVE_TE_GROUPED_LINEAR = safe_import_from("transformer_engine.pytorch", "GroupedLinear")
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
+
+if triton is not None:
+
+    @triton.jit
+    def _nora_normalize_grouped_kernel(
+        a: tl.tensor,
+        grad: tl.tensor,
+        out: tl.tensor,
+        R: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ) -> None:
+        e = tl.program_id(1)
+        r = tl.arange(0, BLOCK_R)[:, None]
+        h = tl.program_id(0) * BLOCK_H + tl.arange(0, BLOCK_H)[None, :]
+        offsets = (e * R + r) * H + h
+        valid = (r < R) & (h < H)
+        x = tl.load(a + offsets, valid, 0).to(tl.float32)
+        norm = tl.sqrt(tl.sum(x * x, axis=0))
+        inv = 1.0 / (norm + 1e-6)
+        y = x * inv[None, :]
+        if grad is not None:
+            dy = tl.load(grad + offsets, valid, 0).to(tl.float32)
+            projection = tl.sum(y * dy, axis=0) / tl.where(norm > 0, norm, 1.0)
+            y = dy * inv[None, :] - y * projection[None, :]
+        tl.store(out + offsets, y, valid)
+
+    @triton.jit
+    def _grouped_lora_wgrad_kernel(
+        grad_out: tl.tensor,
+        inp: tl.tensor,
+        m_indptr: tl.tensor,
+        out_wgrad: tl.tensor,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        BM: tl.constexpr,
+    ) -> None:
+        e = tl.program_id(2)
+        start = tl.load(m_indptr + e)
+        end = tl.load(m_indptr + e + 1)
+        n = tl.program_id(0) * BN + tl.arange(0, BN)
+        k = tl.program_id(1) * BK + tl.arange(0, BK)
+        acc = tl.zeros((BN, BK), dtype=tl.float32)
+        for i in range(start, end, BM):
+            m = i + tl.arange(0, BM)
+            dy = tl.load(grad_out + m[:, None] * N + n[None, :], (m[:, None] < end) & (n[None, :] < N), 0)
+            x = tl.load(inp + m[:, None] * K + k[None, :], (m[:, None] < end) & (k[None, :] < K), 0)
+            acc = tl.dot(tl.trans(dy), x, acc, input_precision="ieee")
+        tl.store(out_wgrad + (e * N + n[:, None]) * K + k[None, :], acc, (n[:, None] < N) & (k[None, :] < K))
+
+
+def _nora_grouped(a: torch.Tensor, grad: torch.Tensor | None = None) -> torch.Tensor:
+    experts, rank, width = a.shape
+    out = torch.empty_like(a)
+    _nora_normalize_grouped_kernel[(triton.cdiv(width, 64), experts)](
+        a, grad, out, rank, width, triton.next_power_of_2(rank), 64
+    )
+    return out
+
+
+class _GroupedNoRA(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, a: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(a)
+        return _nora_grouped(a)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> torch.Tensor:
+        return _nora_grouped(ctx.saved_tensors[0], grad.contiguous())
+
+
+def _grouped_lora_wgrad(grad_out: torch.Tensor, inp: torch.Tensor, m_indptr: torch.Tensor) -> torch.Tensor:
+    experts, n, k = m_indptr.numel() - 1, grad_out.size(1), inp.size(1)
+    if not inp.size(0):
+        return inp.new_zeros((experts, n, k))
+    grad = inp.new_empty((experts, n, k))
+    bn, bk = (16 if n <= 16 else 32), (16 if k <= 16 else 64)
+    _grouped_lora_wgrad_kernel[(triton.cdiv(n, bn), triton.cdiv(k, bk), experts)](
+        grad_out.contiguous(), inp.contiguous(), m_indptr, grad, n, k, bn, bk, 32
+    )
+    return grad
+
+
+def _grouped_bf16(x: torch.Tensor, weight: torch.Tensor, m_indptr: torch.Tensor) -> torch.Tensor:
+    from megatron.bridge.models.rwkv7s.rwkv7s_config import _flashinfer_op
+
+    if not x.size(0):
+        return x.new_empty((0, weight.size(1)))
+    out: torch.Tensor = _flashinfer_op("grouped_mm_bf16")(
+        x.contiguous(), weight.contiguous(), m_indptr, out_dtype=x.dtype, backend="cudnn"
+    )
+    return out
+
+
+class _SM120GroupedLoRAFunction(torch.autograd.Function):
+    """Use cuDNN ragged forward/dgrad and a single Triton grid for each factor's gradient."""
+
+    @staticmethod
+    def forward(
+        ctx: Any, x: torch.Tensor, a_eff: torch.Tensor, b: torch.Tensor, m_indptr: torch.Tensor, scaling: float
+    ) -> torch.Tensor:
+        h = _grouped_bf16(x, a_eff, m_indptr)
+        ctx.save_for_backward(x, h, a_eff, b, m_indptr)
+        ctx.scaling = scaling
+        return _grouped_bf16(h, b, m_indptr) * scaling
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        x, h, a, b, indptr = ctx.saved_tensors
+        dy = (grad_out * ctx.scaling).contiguous()
+        dh = _grouped_bf16(dy, b.mT, indptr)
+        dx = _grouped_bf16(dh, a.mT, indptr)
+        return dx, _grouped_lora_wgrad(dh, x, indptr), _grouped_lora_wgrad(dy, h, indptr), None, None
+
 
 def _normalize_nora_a(weight: torch.Tensor) -> torch.Tensor:
-    """Column-normalize a NoRA A matrix in FP32 to match FlashRWKV2's fused kernel."""
+    """Column-normalize each NoRA A matrix in FP32 to match FlashRWKV2's fused kernel."""
     a = weight.float()
-    return a / (a.norm(dim=0, keepdim=True) + 1e-6)
+    return a / (a.norm(dim=-2, keepdim=True) + 1e-6)
 
 
 def _lora_delta_weight(a: torch.Tensor, b: torch.Tensor, *, use_nora: bool, scaling: float) -> torch.Tensor:
@@ -38,6 +164,8 @@ def _lora_delta_weight(a: torch.Tensor, b: torch.Tensor, *, use_nora: bool, scal
 
 class _RWKV7LoRALinear(Linear):
     """Expose Bridge's adapter enable/disable API on a HF PEFT layer."""
+
+    use_nora: dict[str, bool]
 
     @property
     def _adapter_enabled(self) -> bool:
@@ -51,17 +179,20 @@ class _RWKV7LoRALinear(Linear):
         """Disable the adapter in fused RWKV projections."""
         self.enable_adapters(False)
 
-    def get_delta_weight(self, adapter: str) -> torch.Tensor:
-        """Merge using the same column-normalized A as the NoRA fused operator."""
-        if not getattr(self, "use_nora", {}).get(adapter, False):
-            return super().get_delta_weight(adapter)
-        delta = _lora_delta_weight(
+    def delta_weight(self, adapter: str = "default") -> torch.Tensor:
+        """Keep the delta in FP32 for a single rounding step when merging a master."""
+        return _lora_delta_weight(
             self.lora_A[adapter].weight,
             self.lora_B[adapter].weight,
-            use_nora=True,
+            use_nora=self.use_nora[adapter],
             scaling=self.scaling[adapter],
         )
-        return delta.to(self.get_base_layer().weight.dtype)
+
+    def get_delta_weight(self, adapter: str) -> torch.Tensor:
+        """Return the base-dtype delta expected by PEFT's merge and unmerge."""
+        if not getattr(self, "use_nora", {}).get(adapter, False):
+            return super().get_delta_weight(adapter)
+        return self.delta_weight(adapter).to(self.get_base_layer().weight.dtype)
 
     def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         """Use normalized A for direct module calls as well as fused execution."""
@@ -133,27 +264,45 @@ class _RWKV7SGroupedLoRA(nn.Module):
 
     def effective_a(self) -> torch.Tensor:
         """Return the FP32 A bank with optional per-expert column normalization."""
-        a = self.lora_A.float()
-        return a / (a.norm(dim=1, keepdim=True) + 1e-6) if self.use_nora else a
+        return _normalize_nora_a(self.lora_A) if self.use_nora else self.lora_A.float()
 
     def forward(
-        self, x: torch.Tensor, *, splits: Sequence[int] | None = None, offsets: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        *,
+        splits: Sequence[int] | None = None,
+        offsets: torch.Tensor | None = None,
+        m_indptr: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply the updates to expert-sorted rows given counts or start/end offsets."""
         if not self._adapter_enabled:
             return x.new_zeros((x.size(0), self.out_features))
+        if m_indptr is None:
+            m_indptr = offsets
+        sm120 = x.is_cuda and torch.cuda.get_device_capability(x.device) >= (12, 0)
+        if x.is_cuda:
+            if m_indptr is None:
+                assert splits is not None
+                m_indptr = torch.tensor(list(accumulate(splits, initial=0)), dtype=torch.int32, device=x.device)
+            m_indptr = m_indptr.to(dtype=torch.int32, device=x.device).contiguous()
+            if sm120 and triton is not None and x.dtype == torch.bfloat16:
+                from megatron.bridge.models.rwkv7s.rwkv7s_config import _flashinfer_op
+
+                if _flashinfer_op("grouped_mm_bf16") is not None:
+                    a = _GroupedNoRA.apply(self.lora_A) if self.use_nora and x.size(0) else self.lora_A
+                    out: torch.Tensor = _SM120GroupedLoRAFunction.apply(
+                        x, a.to(x.dtype), self.lora_B.to(x.dtype), m_indptr, self.scaling
+                    )
+                    return out
         if x.size(0) == 0:
-            zero = (self.lora_A.sum() + self.lora_B.sum()) * 0
+            zero = (self.lora_A.sum() + self.lora_B.sum()) * 0 + x.sum()
             return x.new_zeros((0, self.out_features)) + zero.to(x.dtype)
 
         a = self.effective_a().to(x.dtype)
         b = self.lora_B.to(x.dtype)
-        if x.is_cuda and hasattr(torch, "_grouped_mm"):
-            if splits is not None:
-                offs = torch.as_tensor(list(accumulate(splits)), dtype=torch.int32, device=x.device)
-            else:
-                assert offsets is not None
-                offs = offsets[1:].to(dtype=torch.int32, device=x.device)
+        if x.is_cuda and not sm120 and hasattr(torch, "_grouped_mm"):
+            assert m_indptr is not None
+            offs = m_indptr[1:]
             # Grouped GEMM requires 16-byte row strides, including in backward.
             alignment = 16 // x.element_size()
             in_pad, rank_pad, out_pad = (
@@ -171,8 +320,8 @@ class _RWKV7SGroupedLoRA(nn.Module):
         if splits is not None:
             boundaries = list(accumulate(splits, initial=0))
         else:
-            assert offsets is not None
-            boundaries = offsets.tolist()
+            assert m_indptr is not None
+            boundaries = m_indptr.tolist()
         return torch.cat(
             [
                 F.linear(F.linear(x[start:end], a[i]), b[i]) * self.scaling
@@ -188,6 +337,16 @@ class _RWKV7SGroupedLoRA(nn.Module):
         return _lora_delta_weight(
             self.lora_A[expert_idx], self.lora_B[expert_idx], use_nora=self.use_nora, scaling=self.scaling
         )
+
+    def merge_into(self, experts: nn.Module, name: str, merge: Callable[[torch.Tensor, torch.Tensor], object]) -> None:
+        """Apply each local delta, delegating ownership and repacking to sharded experts."""
+        merge_lora = getattr(experts, "merge_lora_and_refresh", None)
+        if merge_lora is not None:
+            merge_lora(name, self, merge)
+            return
+        projection = getattr(experts, f"{name}_proj")
+        for i in range(self.local_num_experts):
+            merge(_expert_weight(projection, i), self.delta_weight(i))
 
     def sample_delta(self, offsets_1d: torch.Tensor) -> torch.Tensor:
         """Evaluate flattened delta coordinates for each expert using only the factors."""
@@ -237,23 +396,30 @@ def merge_and_reset_lora_adapters(
     The caller can use the returned parameters to clear optimizer state for the
     freshly initialized adapters. Expert weights are merged one matrix at a time.
     """
-    reset_params = []
+    reset_params: list[nn.Parameter] = []
     stats = {"num_dense_merged": 0.0, "num_expert_modules_merged": 0.0}
-    norms: dict[str, dict[torch.device, torch.Tensor]] = {"dense": {}, "expert": {}}
+    norms: dict[str, dict[tuple[torch.device, dist.ProcessGroup | None], torch.Tensor]] = {"dense": {}, "expert": {}}
 
-    def merge(weight: torch.Tensor, delta: torch.Tensor, kind: str, gen: torch.Generator) -> None:
+    def merge(
+        weight: torch.Tensor,
+        delta: torch.Tensor,
+        kind: str,
+        gen: torch.Generator,
+        group: dist.ProcessGroup | None = None,
+    ) -> None:
         base = weight.float()
         delta_l2 = torch.linalg.vector_norm(delta)
         base_l2 = torch.linalg.vector_norm(base)
         max_abs = torch.maximum(delta.amax(), -delta.amin())
         values = norms[kind]
-        if weight.device in values:
-            running = values[weight.device]
+        key = (weight.device, group)
+        if key in values:
+            running = values[key]
             running[0].add_(delta_l2.square())
             running[1].add_(base_l2.square())
             running[2].copy_(torch.maximum(running[2], max_abs))
         else:
-            values[weight.device] = torch.stack((delta_l2.square(), base_l2.square(), max_abs))
+            values[key] = torch.stack((delta_l2.square(), base_l2.square(), max_abs))
         merged = base + delta
         weight.copy_(
             stochastic_round_to_bf16(merged, gen) if stochastic_rounding and weight.dtype == torch.bfloat16 else merged
@@ -263,16 +429,21 @@ def merge_and_reset_lora_adapters(
     for chunk in unwrap_model(model if isinstance(model, list) else [model]):
         for module in chunk.modules():
             if isinstance(module, _RWKV7LoRALinear):
-                weight = module.get_base_layer().weight
+                base_layer = module.get_base_layer()
+                weight = cast(nn.Parameter, base_layer.weight)
                 gen = _adapter_generator(weight.device, seed, param_idx=param_idx, ep_rank=0)
-                a, b = module.lora_A["default"].weight, module.lora_B["default"].weight
+                a = cast(nn.Parameter, module.lora_A["default"].weight)
+                b = cast(nn.Parameter, module.lora_B["default"].weight)
                 if "default" in module.merged_adapters:
                     module.merged_adapters.remove("default")
                 else:
-                    delta = _lora_delta_weight(
-                        a, b, use_nora=module.use_nora["default"], scaling=module.scaling["default"]
-                    )
-                    merge(weight, delta, "dense", gen)
+                    delta = module.delta_weight()
+                    merge_delta = getattr(base_layer, "merge_delta_and_refresh", None)
+                    if merge_delta is not None:
+                        group = getattr(base_layer, "master_group", None)
+                        merge_delta(delta, partial(merge, kind="dense", gen=gen, group=group))
+                    else:
+                        merge(weight, delta, "dense", gen)
                     stats["num_dense_merged"] += 1
                 nn.init.kaiming_uniform_(a, a=math.sqrt(5), generator=gen)
                 nn.init.zeros_(b)
@@ -285,11 +456,10 @@ def merge_and_reset_lora_adapters(
                 lora = getattr(module, f"{name}_lora", None)
                 if not isinstance(lora, _RWKV7SGroupedLoRA):
                     continue
-                projection = getattr(module, f"{name}_proj")
                 ep_rank = get_pg_rank(getattr(module, "ep_group", None))
                 gen = _adapter_generator(lora.lora_A.device, seed, param_idx=param_idx, ep_rank=ep_rank)
-                for i in range(lora.local_num_experts):
-                    merge(_expert_weight(projection, i), lora.delta_weight(i), "expert", gen)
+                group = getattr(module, "master_group", None)
+                lora.merge_into(module, name, partial(merge, kind="expert", gen=gen, group=group))
                 lora.reset_parameters(generator=gen)
                 reset_params.extend((lora.lora_A, lora.lora_B))
                 param_idx += 1
@@ -298,7 +468,10 @@ def merge_and_reset_lora_adapters(
 
     for kind, devices in norms.items():
         delta_sq = base_sq = max_abs = 0.0
-        for values in devices.values():
+        for (_, group), values in devices.items():
+            if group is not None:
+                dist.all_reduce(values[:2], group=group)
+                dist.all_reduce(values[2:], op=dist.ReduceOp.MAX, group=group)
             d, w, m = values.tolist()
             delta_sq += d
             base_sq += w
@@ -377,6 +550,16 @@ class RWKV7SLoRA(RWKV7LoRA):
 
     def transform(self, module: nn.Module, name: str | None = None, prefix: str | None = None) -> nn.Module:
         """Add grouped expert adapters and optionally train the FP32 router weight."""
+        from megatron.bridge.models.rwkv7s.modeling_rwkv7s import (
+            _FlashInferNVFP4Experts,
+            _FlashInferNVFP4Linear,
+            _NativeRwkv7sExperts,
+            _Rwkv7sEPExperts,
+        )
+
+        if isinstance(module, (_FlashInferNVFP4Linear, _FlashInferNVFP4Experts)) and module.prepack_frozen_weights:
+            module.requires_grad_(False)
+            module.refresh_nvfp4_cache()
         if (
             self.train_router
             and name == "gate"
@@ -387,8 +570,6 @@ class RWKV7SLoRA(RWKV7LoRA):
             return module
         if self.expert_dim > 0 and name == "experts":
             from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
-
-            from megatron.bridge.models.rwkv7s.modeling_rwkv7s import _NativeRwkv7sExperts, _Rwkv7sEPExperts
 
             if isinstance(module, Rwkv7sExperts):
                 module = _NativeRwkv7sExperts(module, None, ep_all_to_all_fp8=False)

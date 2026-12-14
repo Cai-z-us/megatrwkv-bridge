@@ -9,7 +9,7 @@ from abc import abstractmethod
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
-from functools import cache
+from functools import cache, partial
 from itertools import accumulate
 from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
@@ -28,7 +28,7 @@ from megatron.core.utils import get_pg_rank, get_pg_size, make_sharded_tensor_fo
 from torch.utils.checkpoint import checkpoint
 
 from megatron.bridge.models.rwkv7.modeling_rwkv7 import _RWKV7ReplicaBase
-from megatron.bridge.models.rwkv7s.rwkv7s_config import RWKV7SLowPrecisionMode, RWKV7SModelConfig
+from megatron.bridge.models.rwkv7s.rwkv7s_config import RWKV7SLowPrecisionMode, RWKV7SModelConfig, _flashinfer_op
 from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 
 
@@ -74,7 +74,7 @@ def _te_recipe(precision: RWKV7SLowPrecisionMode, device: torch.device) -> tuple
     if precision == "bf16":
         return None, 1
     major, _ = torch.cuda.get_device_capability(device)
-    if precision == "nvfp4_mixed":
+    if precision in ("nvfp4_mixed", "nvfp4_all"):
         sm12 = major >= 12
         # TE 2.16 grouped NVFP4 on SM12x accepts multiples of 64 without RHT or SR.
         return NVFP4BlockScaling(disable_rht=sm12, disable_stochastic_rounding=sm12), 64 if sm12 else 128
@@ -123,8 +123,25 @@ def _recompute_context() -> Iterator[None]:
         _RECOMPUTING.reset(token)
 
 
-def _checkpoint_contexts() -> tuple[AbstractContextManager[None], AbstractContextManager[None]]:
-    return nullcontext(), _recompute_context()
+@contextmanager
+def _wkv_context(interval: int, *, suppress: bool | None = None) -> Iterator[None]:
+    from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+
+    flash_rwkv2 = load_flash_rwkv2()
+    boundary = getattr(flash_rwkv2, "tmix_wkv7_suppress_boundary_save", None)
+    checkpoint_interval = getattr(flash_rwkv2, "tmix_wkv7_checkpoint_interval", None)
+    with (
+        boundary(suppress) if suppress is not None and boundary else nullcontext(),
+        checkpoint_interval(interval) if interval != 16 and checkpoint_interval else nullcontext(),
+        _recompute_context() if suppress is False else nullcontext(),
+    ):
+        yield
+
+
+def _checkpoint_contexts(
+    wkv_checkpoint_interval: int = 16,
+) -> tuple[AbstractContextManager[None], AbstractContextManager[None]]:
+    return _wkv_context(wkv_checkpoint_interval, suppress=True), _wkv_context(wkv_checkpoint_interval, suppress=False)
 
 
 _FP8_WIRE_DTYPE = torch.float8_e4m3fn
@@ -133,6 +150,19 @@ _FP8_SCALE_MIN = 1e-30
 
 
 if triton is not None:
+
+    @triton.jit
+    def _scatter_grouped_scales(
+        sf: tl.tensor, sf_rows: tl.tensor, out: tl.tensor, rows: tl.tensor, WIDTH: tl.constexpr, BLOCK: tl.constexpr
+    ) -> None:
+        # CUTLASS layout [M // 128, K // 64, 32, 4, 4] for blocks of 16 values.
+        idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        row = idx // WIDTH
+        col = idx % WIDTH
+        valid = row < rows
+        m = tl.load(sf_rows + row, valid, 0)
+        offset = (m // 128) * (128 * WIDTH) + (col // 4) * 512 + (m % 32) * 16 + (m % 128 // 32) * 4 + col % 4
+        tl.store(out + offset, tl.load(sf + idx, valid, 0), valid)
 
     @triton.jit
     def _pack_fp8_blocks(rows, values, scales, WIDTH: tl.constexpr, STRIDE_R: tl.constexpr, STRIDE_H: tl.constexpr):
@@ -165,6 +195,32 @@ if triton is not None:
         elems = tl.load(values + row * STRIDE_R + columns).to(tl.float32)
         scale = tl.load(scales + row * (STRIDE_R // 4) + block)
         tl.store(rows + row * WIDTH + columns, elems * scale)
+
+    @triton.jit
+    def _weighted_precombine_forward(
+        local_out: tl.tensor,
+        route_weights: tl.tensor,
+        order: tl.tensor,
+        offsets: tl.tensor,
+        combined: tl.tensor,
+        WIDTH: tl.constexpr,
+        OUT_R: tl.constexpr,
+        OUT_H: tl.constexpr,
+        WEIGHT_R: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ) -> None:
+        row = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+        start = tl.load(offsets + row)
+        end = tl.load(offsets + row + 1)
+        acc = tl.zeros((BLOCK_H,), tl.float32)
+        for i in range(start, end):
+            route = tl.load(order + i)
+            out = tl.load(local_out + route * OUT_R + h * OUT_H, h < WIDTH, 0).to(tl.float32)
+            if route_weights is not None:
+                out *= tl.load(route_weights + route * WEIGHT_R).to(tl.float32)
+            acc += out
+        tl.store(combined + row * WIDTH + h, acc, h < WIDTH)
 
     @triton.jit
     def _weighted_precombine_backward(
@@ -366,10 +422,57 @@ class _DispatchAllToAll(torch.autograd.Function):
         return rows, weights, None, None, None, None, None, None, None, None
 
 
-class _WeightedPreCombine(torch.autograd.Function):
-    """Weight and sum local expert outputs in chunks without materializing FP32 [routes, H] buffers."""
+def _reduce_routes(
+    rows: torch.Tensor, weights: torch.Tensor | None, order: torch.Tensor, offsets: torch.Tensor
+) -> torch.Tensor:
+    num_unique, width = offsets.numel() - 1, rows.size(1)
+    combined = rows.new_empty((num_unique, width))
+    _weighted_precombine_forward[(num_unique, triton.cdiv(width, 256))](
+        rows,
+        weights,
+        order,
+        offsets,
+        combined,
+        width,
+        *rows.stride(),
+        weights.stride(0) if weights is not None else 0,
+        256,
+        enable_fp_fusion=False,
+    )
+    return combined
 
-    _CHUNK_ROWS = 4096
+
+class _GatherRoutes(torch.autograd.Function):
+    """Reuse the combine order for dgrad instead of scattering with BF16 atomics."""
+
+    @staticmethod
+    def forward(
+        ctx: Any, x: torch.Tensor, indices: torch.Tensor, order: torch.Tensor, offsets: torch.Tensor
+    ) -> torch.Tensor:
+        ctx.save_for_backward(order, offsets)
+        return x.index_select(0, indices)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
+        return _reduce_routes(grad, None, *ctx.saved_tensors), None, None, None
+
+
+def _route_layout(indices: torch.Tensor, num_unique: int) -> tuple[torch.Tensor, torch.Tensor]:
+    sorted_indices, order = indices.sort(stable=True)
+    return order, _expert_offsets(sorted_indices, num_unique)
+
+
+def _gather_routes(
+    x: torch.Tensor, indices: torch.Tensor
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+    if triton is None or not x.is_cuda or not x.size(0):
+        return x.index_select(0, indices), None
+    layout = _route_layout(indices, x.size(0))
+    return _GatherRoutes.apply(x, indices, *layout), layout
+
+
+class _WeightedPreCombine(torch.autograd.Function):
+    """Reduce each token in stable route order, rounding only the final FP32 sum."""
 
     @staticmethod
     def forward(
@@ -378,28 +481,24 @@ class _WeightedPreCombine(torch.autograd.Function):
         route_weights: torch.Tensor,
         recv_indices: torch.Tensor,
         num_unique: int,
+        layout: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         ctx.save_for_backward(local_out, route_weights, recv_indices)
-        combined = local_out.new_zeros((num_unique, local_out.size(-1)))
-        for idx, out, w in zip(
-            recv_indices.split(_WeightedPreCombine._CHUNK_ROWS),
-            local_out.split(_WeightedPreCombine._CHUNK_ROWS),
-            route_weights.split(_WeightedPreCombine._CHUNK_ROWS),
-            strict=True,
-        ):
-            combined.index_add_(0, idx, (out.float() * w.float().unsqueeze(-1)).to(local_out.dtype))
-        return combined
+        width = local_out.size(1)
+        if triton is not None and local_out.is_cuda and num_unique:
+            return _reduce_routes(local_out, route_weights, *(layout or _route_layout(recv_indices, num_unique)))
+        combined = local_out.new_zeros((num_unique, width), dtype=torch.float32)
+        combined.index_add_(0, recv_indices, local_out.float() * route_weights.float().unsqueeze(-1))
+        return combined.to(local_out.dtype)
 
     @staticmethod
     def backward(ctx: Any, grad_combined: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         local_out, route_weights, recv_indices = ctx.saved_tensors
         need_local, need_weights = ctx.needs_input_grad[:2]
-        grad_local = local_out.new_empty(local_out.shape) if need_local else None
-        grad_weights = route_weights.new_empty(route_weights.shape) if need_weights else None
         num_routes, width = local_out.shape
-        if num_routes == 0:
-            return grad_local, grad_weights, None, None
-        if triton is not None and local_out.is_cuda:
+        if triton is not None and local_out.is_cuda and num_routes:
+            grad_local = local_out.new_empty(local_out.shape) if need_local else None
+            grad_weights = route_weights.new_empty(route_weights.shape) if need_weights else None
             _weighted_precombine_backward[(num_routes,)](
                 grad_combined,
                 local_out,
@@ -417,23 +516,11 @@ class _WeightedPreCombine(torch.autograd.Function):
                 256,
                 enable_fp_fusion=False,
             )
-            return grad_local, grad_weights, None, None
-
-        offset = 0
-        for idx, out, w in zip(
-            recv_indices.split(_WeightedPreCombine._CHUNK_ROWS),
-            local_out.split(_WeightedPreCombine._CHUNK_ROWS),
-            route_weights.split(_WeightedPreCombine._CHUNK_ROWS),
-            strict=True,
-        ):
-            grad_routed = grad_combined.index_select(0, idx)
-            next_offset = offset + idx.size(0)
-            if grad_local is not None:
-                grad_local[offset:next_offset] = (grad_routed.float() * w.float().unsqueeze(-1)).to(local_out.dtype)
-            if grad_weights is not None:
-                grad_weights[offset:next_offset] = (grad_routed.float() * out.float()).sum(dim=-1)
-            offset = next_offset
-        return grad_local, grad_weights, None, None
+        else:
+            grad = grad_combined.index_select(0, recv_indices).float()
+            grad_local = (grad * route_weights.float()[:, None]).to(local_out.dtype) if need_local else None
+            grad_weights = (grad * local_out.float()).sum(-1).to(route_weights.dtype) if need_weights else None
+        return grad_local, grad_weights, None, None, None
 
 
 class _CombineAllToAll(torch.autograd.Function):
@@ -465,15 +552,22 @@ class _CombineAllToAll(torch.autograd.Function):
 
 
 def _topk_routes(
-    hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor, num_experts: int
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    num_experts: int,
+    *,
+    local: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Start in HF's top-k-position-major order within each expert.
     expert_ids, order = top_k_index.T.reshape(-1).sort(stable=True)
     # HF uses num_experts as a sentinel for a masked route.
-    num_routes = torch.searchsorted(expert_ids, num_experts).item()
-    expert_ids, order = expert_ids[:num_routes], order[:num_routes]
+    if not local:
+        num_routes = torch.searchsorted(expert_ids, num_experts).item()
+        expert_ids, order = expert_ids[:num_routes], order[:num_routes]
     token_indices = order.remainder(max(hidden_states.size(0), 1))
-    return expert_ids, token_indices, top_k_weights.T.reshape(-1).index_select(0, order)
+    weights = top_k_weights.T.reshape(-1).index_select(0, order)
+    return expert_ids, token_indices, weights
 
 
 class _EPDispatch:
@@ -557,9 +651,10 @@ class _EPDispatch:
         run_local: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         received, weights = dispatched
-        local_out = run_local(received.index_select(0, self.recv_indices), self.recv_expert_ids)
+        routed, layout = _gather_routes(received, self.recv_indices)
+        local_out = run_local(routed, self.recv_expert_ids)
         return _WeightedPreCombine.apply(
-            local_out, weights.index_select(0, self.local_order), self.recv_indices, received.size(0)
+            local_out, weights.index_select(0, self.local_order), self.recv_indices, received.size(0), layout
         )
 
     def start_combine(
@@ -614,14 +709,18 @@ def _dispatch_experts(
     """Dispatch unique token rows per EP rank or subgroup and combine their contributions."""
     ep_size = get_pg_size(ep_group)
     expert_ids, token_indices, weights = _topk_routes(
-        hidden_states, top_k_index, top_k_weights, local_num_experts * ep_size
+        hidden_states, top_k_index, top_k_weights, local_num_experts * ep_size, local=ep_size == 1
     )
     if ep_size == 1:
-        rows = run_local(hidden_states.index_select(0, token_indices), expert_ids)
-        output = torch.zeros_like(hidden_states, dtype=top_k_weights.dtype)
-        return output.index_add_(0, token_indices, (rows * weights.unsqueeze(-1)).to(output.dtype)).to(
-            hidden_states.dtype
-        )
+        # Keep a fixed route count. Zero the sorted sentinel tail before quantization
+        # so even a completely masked token cannot affect the activation scale.
+        masked = expert_ids == local_num_experts
+        routed, layout = _gather_routes(hidden_states, token_indices)
+        routed.masked_fill_(masked[:, None], 0)
+        weights = weights.masked_fill(masked, 0)
+        rows = run_local(routed, expert_ids.clamp_max_(local_num_experts - 1))
+        combined: torch.Tensor = _WeightedPreCombine.apply(rows, weights, token_indices, hidden_states.size(0), layout)
+        return combined.to(hidden_states.dtype)
 
     assert ep_group is not None
     dispatch = _EPDispatch(
@@ -683,7 +782,9 @@ def _ep_subgroups(ep_group: dist.ProcessGroup, subgroup_size: int) -> tuple[dist
 
 def _expert_offsets(expert_ids: torch.Tensor, local_num_experts: int) -> torch.Tensor:
     return torch.searchsorted(
-        expert_ids, torch.arange(local_num_experts + 1, device=expert_ids.device, dtype=expert_ids.dtype)
+        expert_ids,
+        torch.arange(local_num_experts + 1, device=expert_ids.device, dtype=expert_ids.dtype),
+        out_int32=True,
     )
 
 
@@ -826,6 +927,9 @@ class _NativeRwkv7sExperts(_Rwkv7sEPExperts):
         self.local_num_experts = self.up_proj.size(0)
 
     def _run_local(self, rows: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        group = getattr(self, "master_group", None)
+        up_proj = _gather_master_rows(self.up_proj, group)
+        down_proj = _gather_master_rows(self.down_proj, group)
         offsets = _expert_offsets(expert_ids, self.local_num_experts)
         boundaries = offsets.tolist()
         slices = [(i, start, end) for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])) if start != end]
@@ -835,19 +939,431 @@ class _NativeRwkv7sExperts(_Rwkv7sEPExperts):
         if self.up_lora is None and self.down_lora is None:
             return torch.cat(
                 [
-                    F.linear(F.linear(rows[start:end], self.up_proj[i]).relu().square(), self.down_proj[i])
+                    F.linear(F.linear(rows[start:end], up_proj[i]).relu().square(), down_proj[i])
                     for i, start, end in slices
                 ]
             )
 
-        up = torch.cat([F.linear(rows[start:end], self.up_proj[i]) for i, start, end in slices])
+        up = torch.cat([F.linear(rows[start:end], up_proj[i]) for i, start, end in slices])
         if self.up_lora is not None:
             up = up + self.up_lora(rows, offsets=offsets)
         activated = up.relu().square()
-        down = torch.cat([F.linear(activated[start:end], self.down_proj[i]) for i, start, end in slices])
+        down = torch.cat([F.linear(activated[start:end], down_proj[i]) for i, start, end in slices])
         if self.down_lora is not None:
             down = down + self.down_lora(activated, offsets=offsets)
         return down
+
+
+_NVFP4 = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+_MergeWeight = Callable[[torch.Tensor, torch.Tensor], object]
+
+
+def _sm120(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) >= (12, 0)
+
+
+def _can_pack(weight: torch.Tensor, *, out_features: int | None = None) -> bool:
+    return (
+        _sm120(weight.device)
+        and weight.dtype == torch.bfloat16
+        and (out_features or weight.size(-2)) % 128 == 0
+        and weight.size(-1) % 128 == 0
+        and _flashinfer_op("fp4_quantize") is not None
+    )
+
+
+def _nvfp4_alpha(x: torch.Tensor) -> torch.Tensor:
+    # Reduce all activation rows together, or one matrix per expert in a weight bank.
+    low, high = torch.aminmax(x.flatten(1), dim=1) if x.ndim == 3 else torch.aminmax(x)
+    return torch.maximum(-low, high).float().clamp_min_(1e-12).view(-1) / (448 * 6)
+
+
+def _quantize_nvfp4_activations(x: torch.Tensor, *, swizzled: bool = True) -> _NVFP4:
+    x = x.contiguous()
+    alpha = _nvfp4_alpha(x)
+    fp4, sf = _flashinfer_op("fp4_quantize")(x, alpha.reciprocal(), sf_vec_size=16, is_sf_swizzled_layout=swizzled)
+    return fp4.view(torch.uint8), sf.view(torch.uint8), alpha
+
+
+def _nvfp4_mm(x: torch.Tensor, weight: _NVFP4) -> torch.Tensor:
+    w, sf, alpha = weight
+    a, a_sf, a_alpha = _quantize_nvfp4_activations(x.reshape(-1, x.size(-1)))
+    out: torch.Tensor = _flashinfer_op("mm_fp4")(
+        a, w.T, a_sf, sf.T, alpha=a_alpha * alpha, out_dtype=torch.bfloat16, block_size=16, backend="auto"
+    )
+    return out.view(*x.shape[:-1], w.size(0))
+
+
+class _PrepackedNVFP4LinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, w: _NVFP4, wt: _NVFP4) -> torch.Tensor:
+        ctx.save_for_backward(*wt)
+        return _nvfp4_mm(x, w)
+
+    @staticmethod
+    def backward(ctx: Any, dy: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        return _nvfp4_mm(dy, ctx.saved_tensors), None, None
+
+
+def _local_master_rows(rows: torch.Tensor, group: dist.ProcessGroup | None) -> torch.Tensor:
+    return rows if group is None else rows.chunk(group.size())[group.rank()]
+
+
+def _gather_master_rows(rows: torch.Tensor, group: dist.ProcessGroup | None) -> torch.Tensor:
+    if group is None:
+        return rows
+    if rows.requires_grad and torch.is_grad_enabled():
+        from torch.distributed.nn.functional import all_gather
+
+        return torch.cat(all_gather(rows, group=group))
+    result = rows.new_empty((group.size() * rows.size(0), *rows.shape[1:]))
+    dist.all_gather_into_tensor(result, rows.contiguous(), group=group)
+    return result
+
+
+def _load_master_shard(
+    module: _FlashInferNVFP4Linear | _FlashInferNVFP4Experts,
+    state_dict: dict[str, torch.Tensor],
+    prefix: str,
+    local_metadata: dict[str, Any],
+    *args: Any,
+) -> None:
+    group = module.master_group
+    assert group is not None
+    for name in module.master_names:
+        key = prefix + name
+        if key in state_dict and state_dict[key].shape != getattr(module, name).shape:
+            shard = _local_master_rows(state_dict[key], group)
+            state_dict[key] = shard.clone() if local_metadata.get("assign_to_params_buffers") else shard
+
+
+def _refresh_after_load(module: _FlashInferNVFP4Linear | _FlashInferNVFP4Experts, incompatible_keys: Any) -> None:
+    module.refresh_nvfp4_cache()
+
+
+def _init_frozen_master(
+    module: _FlashInferNVFP4Linear | _FlashInferNVFP4Experts,
+    names: tuple[str, ...],
+    buffers: tuple[str, ...],
+    *,
+    prepack_frozen_weights: bool,
+    shard_frozen_bf16_master: bool,
+    dp_group: dist.ProcessGroup | None,
+) -> None:
+    module.prepack_frozen_weights = prepack_frozen_weights
+    module.master_names = names
+    module.master_group = None
+    if shard_frozen_bf16_master and dp_group is not None and dp_group.size() > 1:
+        module.master_group = dp_group
+        for name in names:
+            weight = getattr(module, name)
+            if weight.size(0) % dp_group.size():
+                raise ValueError(f"Cannot shard {name} with {weight.size(0)} rows over {dp_group.size()} DP ranks.")
+            # Clone to release the full backing storage, including for an EP-local view.
+            shard = _local_master_rows(weight.detach(), dp_group).clone()
+            setattr(module, name, torch.nn.Parameter(shard, requires_grad=False))
+        module.register_load_state_dict_pre_hook(_load_master_shard)
+    for prefix in buffers:
+        for suffix in ("fp4", "sf", "alpha"):
+            module.register_buffer(f"{prefix}_{suffix}", None, persistent=False)
+    module.register_load_state_dict_post_hook(_refresh_after_load)
+
+
+def _store_nvfp4(module: torch.nn.Module, prefix: str, packed: _NVFP4) -> None:
+    fp4, sf, alpha = packed
+    setattr(module, f"{prefix}_fp4", fp4)
+    setattr(module, f"{prefix}_sf", sf)
+    setattr(module, f"{prefix}_alpha", mark_keep_in_fp32(alpha))
+
+
+def _packed_weight(module: torch.nn.Module, prefix: str) -> _NVFP4:
+    return getattr(module, f"{prefix}_fp4"), getattr(module, f"{prefix}_sf"), getattr(module, f"{prefix}_alpha")
+
+
+class _FlashInferNVFP4Linear(torch.nn.Linear):
+    """Bias-free linear with a BF16 master and transient forward and dgrad packs."""
+
+    master_group: dist.ProcessGroup | None
+    master_names: tuple[str, ...]
+    prepack_frozen_weights: bool
+
+    def __init__(
+        self,
+        linear: torch.nn.Linear,
+        *,
+        prepack_frozen_weights: bool = True,
+        shard_frozen_bf16_master: bool = False,
+        dp_group: dist.ProcessGroup | None = None,
+    ) -> None:
+        super().__init__(linear.in_features, linear.out_features, bias=False, device="meta", dtype=linear.weight.dtype)
+        self.weight = linear.weight
+        _init_frozen_master(
+            self,
+            ("weight",),
+            ("w", "wt"),
+            prepack_frozen_weights=prepack_frozen_weights,
+            shard_frozen_bf16_master=shard_frozen_bf16_master,
+            dp_group=dp_group,
+        )
+
+    @torch.no_grad()
+    def refresh_nvfp4_cache(self) -> None:
+        """Repack the frozen master after loading weights or merging an adapter."""
+        if not self.prepack_frozen_weights or self.weight.requires_grad:
+            return
+        if _can_pack(self.weight, out_features=self.out_features):
+            weight = _gather_master_rows(self.weight, self.master_group)
+            _store_nvfp4(self, "w", _quantize_nvfp4_activations(weight))
+            _store_nvfp4(self, "wt", _quantize_nvfp4_activations(weight.T))
+
+    @torch.no_grad()
+    def merge_delta_and_refresh(self, delta: torch.Tensor, merge: _MergeWeight) -> None:
+        """Apply the local rows of a ReLoRA delta, then regenerate both execution copies."""
+        merge(self.weight, _local_master_rows(delta, self.master_group))
+        self.refresh_nvfp4_cache()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Use the original BF16 operation for trainable or unsupported weights."""
+        if (
+            not self.weight.requires_grad
+            and self.prepack_frozen_weights
+            and x.numel()
+            and x.dtype == torch.bfloat16
+            and _sm120(x.device)
+            and _flashinfer_op("mm_fp4") is not None
+        ):
+            if self.w_fp4 is None:
+                self.refresh_nvfp4_cache()
+            if self.w_fp4 is not None:
+                out: torch.Tensor = _PrepackedNVFP4LinearFn.apply(
+                    x, _packed_weight(self, "w"), _packed_weight(self, "wt")
+                )
+                return out
+        return F.linear(x, _gather_master_rows(self.weight, self.master_group))
+
+
+def _grouped_layout(ids: torch.Tensor, indptr: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Round each segment separately. SM12x CUTLASS offsets each group's swizzled
+    # scale storage at floor((padded_start + 127 * expert) / 128) * 128.
+    counts = (indptr.diff() + 3) & -4
+    padded = torch.cat((indptr[:1], counts.cumsum(0, dtype=torch.int32)))
+    rows = torch.arange(ids.numel(), dtype=torch.int32, device=ids.device)
+    local = rows - indptr.index_select(0, ids)
+    starts = padded.index_select(0, ids)
+    sf_starts = (starts + ids.int() * 127) & -128
+    return padded, (starts + local).long(), sf_starts + local
+
+
+def _pack_expert_weights(weight: torch.Tensor, group: dist.ProcessGroup | None) -> _NVFP4:
+    e, n, k = weight.shape
+    quantize = _flashinfer_op("scaled_fp4_grouped_quantize")
+    if quantize is not None:
+        weight = weight.contiguous()
+        alpha = _nvfp4_alpha(weight)
+        lengths = torch.full((e,), n, dtype=torch.int32, device=weight.device)
+        q, sf = quantize(weight, lengths, alpha.reciprocal())
+        # Undo the masked GEMM views to expose the underlying [E,N,K/2] and
+        # [E,N/128,K/64,32,4,4] CUTLASS storage without copying either bank.
+        q = q.permute(2, 0, 1).view(torch.uint8)
+        sf = sf.permute(5, 2, 4, 0, 1, 3).view(torch.uint8)
+    else:
+        # N and K are multiples of 128, so flattening preserves each expert's 128x4 tiles.
+        q, sf, alpha = _quantize_nvfp4_activations(weight.reshape(-1, k))
+        alpha = alpha.expand(e).contiguous()
+    return (
+        _gather_master_rows(q.view(e, n, k // 2), group),
+        _gather_master_rows(sf.view(e, n, k // 16), group),
+        _gather_master_rows(alpha, group),
+    )
+
+
+def _grouped_nvfp4_mm(
+    x: torch.Tensor, weight: _NVFP4, padded: torch.Tensor, rows: torch.Tensor, sf_rows: torch.Tensor
+) -> torch.Tensor:
+    w, w_sf, w_alpha = weight
+    if not x.size(0):
+        return x.new_empty((0, w.size(1)))
+    q, sf, alpha = _quantize_nvfp4_activations(x, swizzled=False)
+    # Fixed upper bounds avoid a device-to-host read of padded[-1].
+    capacity = (x.size(0) + 3 * w.size(0) + 3) & -4
+    sf_capacity = (capacity + 127 * w.size(0) + 127) & -128
+    a = q.new_zeros((capacity, q.size(1)))
+    a.index_copy_(0, rows, q)
+    a_sf = sf.new_zeros((sf_capacity, sf.size(1)))
+    _scatter_grouped_scales[(triton.cdiv(sf.numel(), 256),)](sf, sf_rows, a_sf, x.size(0), sf.size(1), 256)
+    out: torch.Tensor = _flashinfer_op("group_gemm_nvfp4_nt_groupwise")(
+        a,
+        w,
+        a_sf,
+        w_sf,
+        padded,
+        alpha=alpha * w_alpha,
+        tile_m=128,
+        tile_n=128,
+        tile_k=128,
+        swap_ab=True,
+        out_dtype=torch.bfloat16,
+    )
+    return out.index_select(0, rows)
+
+
+class _PrepackedNVFP4GroupedFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        w: _NVFP4 | torch.Tensor,
+        wt: _NVFP4 | None,
+        indptr: torch.Tensor,
+        padded: torch.Tensor,
+        rows: torch.Tensor,
+        sf_rows: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.prepacked = wt is not None
+        if isinstance(w, torch.Tensor):
+            ctx.save_for_backward(x if w.requires_grad else None, w, indptr, padded, rows, sf_rows)
+            w = _pack_expert_weights(w, None)
+        else:
+            assert wt is not None
+            ctx.save_for_backward(*wt, padded, rows, sf_rows)
+        return _grouped_nvfp4_mm(x, w, padded, rows, sf_rows)
+
+    @staticmethod
+    def backward(ctx: Any, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        saved = ctx.saved_tensors
+        dw = None
+        if ctx.prepacked:
+            wt = saved[:3]
+        else:
+            from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad
+
+            x, weight, indptr = saved[:3]
+            wt = _pack_expert_weights(weight.mT, None)
+            if x is not None:
+                dw = _grouped_lora_wgrad(dy, x, indptr)
+        dx = _grouped_nvfp4_mm(dy, wt, *saved[3:])
+        return dx, dw, None, None, None, None, None
+
+
+class _GroupedBF16Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor, indptr: torch.Tensor) -> torch.Tensor:
+        from megatron.bridge.peft.rwkv7 import _grouped_bf16
+
+        ctx.save_for_backward(x if weight.requires_grad else None, weight, indptr)
+        out: torch.Tensor = _grouped_bf16(x, weight, indptr)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        from megatron.bridge.peft.rwkv7 import _grouped_bf16, _grouped_lora_wgrad
+
+        x, weight, indptr = ctx.saved_tensors
+        dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
+        return _grouped_bf16(grad, weight.mT, indptr), dw, None
+
+
+class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
+    """Execute packed expert banks with device-resident ragged routing metadata."""
+
+    master_group: dist.ProcessGroup | None
+    master_names: tuple[str, ...]
+    prepack_frozen_weights: bool
+
+    def __init__(
+        self,
+        experts: Rwkv7sExperts,
+        *,
+        up_precision: RWKV7SLowPrecisionMode = "nvfp4_all",
+        down_precision: RWKV7SLowPrecisionMode = "nvfp4_all",
+        prepack_frozen_weights: bool = True,
+        shard_frozen_bf16_master: bool = False,
+        dp_group: dist.ProcessGroup | None = None,
+        ep_group: dist.ProcessGroup | None = None,
+        ep_all_to_all_fp8: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(experts, ep_group, ep_all_to_all_fp8=ep_all_to_all_fp8, **kwargs)
+        self.up_precision = up_precision
+        self.down_precision = down_precision
+        _init_frozen_master(
+            self,
+            ("up_proj", "down_proj"),
+            ("up", "up_t", "down", "down_t"),
+            prepack_frozen_weights=prepack_frozen_weights,
+            shard_frozen_bf16_master=shard_frozen_bf16_master and get_pg_size(ep_group) == 1,
+            dp_group=dp_group,
+        )
+        for name in ("up", "down"):
+            self.register_buffer(f"{name}_bf16", None, persistent=False)
+
+    def _uses_nvfp4(self, name: str) -> bool:
+        return (
+            getattr(self, f"{name}_precision") in ("nvfp4_all", "nvfp4_mixed")
+            and _can_pack(getattr(self, f"{name}_proj"))
+            and _flashinfer_op("group_gemm_nvfp4_nt_groupwise") is not None
+        )
+
+    @torch.no_grad()
+    def refresh_nvfp4_cache(self, projection: str | None = None) -> None:
+        """Gather compact local packs, retaining BF16 execution copies for mixed layers."""
+        if not self.prepack_frozen_weights:
+            return
+        for name in ("up", "down") if projection is None else (projection,):
+            weight = getattr(self, f"{name}_proj")
+            if weight.requires_grad or weight.is_meta:
+                continue
+            if self._uses_nvfp4(name):
+                _store_nvfp4(self, name, _pack_expert_weights(weight, self.master_group))
+                _store_nvfp4(self, f"{name}_t", _pack_expert_weights(weight.mT, self.master_group))
+            elif self.master_group is not None and _sm120(weight.device):
+                setattr(self, f"{name}_bf16", _gather_master_rows(weight, self.master_group))
+
+    @torch.no_grad()
+    def merge_lora_and_refresh(self, name: str, lora: _RWKV7SGroupedLoRA, merge: _MergeWeight) -> None:
+        """Merge the owned range of adapter matrices and refresh that projection."""
+        master = getattr(self, f"{name}_proj")
+        first = self.master_group.rank() * master.size(0) if self.master_group is not None else 0
+        for i, weight in enumerate(master.unbind()):
+            merge(weight, lora.delta_weight(first + i))
+        self.refresh_nvfp4_cache(name)
+
+    def _run_local(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        if (
+            not _sm120(routed.device)
+            or routed.dtype != torch.bfloat16
+            or triton is None
+            or _flashinfer_op("grouped_mm_bf16") is None
+        ):
+            return super()._run_local(routed, expert_ids)
+
+        indptr = _expert_offsets(expert_ids, self.local_num_experts)
+        layout = None
+
+        def project(name: str, x: torch.Tensor) -> torch.Tensor:
+            nonlocal layout
+            weight = getattr(self, f"{name}_proj")
+            if self._uses_nvfp4(name):
+                if layout is None:
+                    layout = _grouped_layout(expert_ids, indptr)
+                if self.prepack_frozen_weights and not weight.requires_grad:
+                    if getattr(self, f"{name}_fp4") is None:
+                        self.refresh_nvfp4_cache(name)
+                    w, wt = _packed_weight(self, name), _packed_weight(self, f"{name}_t")
+                else:
+                    w, wt = weight, None
+                out: torch.Tensor = _PrepackedNVFP4GroupedFn.apply(x, w, wt, indptr, *layout)
+            else:
+                if self.master_group is not None:
+                    if getattr(self, f"{name}_bf16") is None:
+                        self.refresh_nvfp4_cache(name)
+                    weight = getattr(self, f"{name}_bf16")
+                out = _GroupedBF16Fn.apply(x, weight, indptr)
+            lora = self.up_lora if name == "up" else self.down_lora
+            return out if lora is None else out + lora(x, m_indptr=indptr)
+
+        activated = project("up", routed).relu().square()
+        return project("down", activated)
 
 
 class _TERwkv7sExperts(_Rwkv7sEPExperts):
@@ -944,27 +1460,47 @@ def _replace_with_te_projections(
     model_config: RWKV7SModelConfig,
     ep_group: dist.ProcessGroup | None,
     *,
+    dp_group: dist.ProcessGroup | None = None,
     intra_group: dist.ProcessGroup | None = None,
     inter_group: dist.ProcessGroup | None = None,
 ) -> None:
-    """Replace projections while keeping FlashRWKV2's T0 and readout outside TE autocast."""
+    """Select local projection backends while retaining a common EP transport."""
     precision = model_config.low_precision_mode
-    fp8_or_bf16: RWKV7SLowPrecisionMode = "bf16" if precision == "bf16" else "fp8"
+    # In mixed mode only the interior routed up projections use NVFP4.
+    dense_precision: RWKV7SLowPrecisionMode = "fp8" if precision == "nvfp4_mixed" else precision
     copy_weights = model_config.perform_initialization
-    ep_all_to_all_fp8 = model_config.resolved_ep_all_to_all_fp8()
-    ep_all_to_all_fp8_combine = model_config.resolved_ep_all_to_all_fp8_combine()
+    use_flashinfer = model_config.resolved_use_flashinfer_grouped_experts()
+    use_te = model_config.use_te_projections and _TELinearBase is not torch.nn.Module
+    transport = dict(
+        ep_group=ep_group,
+        ep_all_to_all_fp8=model_config.resolved_ep_all_to_all_fp8(),
+        ep_all_to_all_fp8_combine=model_config.resolved_ep_all_to_all_fp8_combine(),
+        intra_group=intra_group,
+        inter_group=inter_group,
+        ep_overlap_chunks=model_config.ep_overlap_chunks,
+    )
+    master_options = dict(
+        prepack_frozen_weights=model_config.prepack_frozen_weights,
+        shard_frozen_bf16_master=model_config.shard_frozen_bf16_master,
+        dp_group=dp_group,
+    )
 
     def _swap(parent: torch.nn.Module, attr: str) -> None:
         linear = getattr(parent, attr)
         if not isinstance(linear, torch.nn.Linear) or linear.bias is not None:
             raise ValueError(f"Expected bias-free nn.Linear for TE projection '{attr}', got {type(linear).__name__}.")
+        if use_flashinfer and model_config.prepack_frozen_weights and precision == "nvfp4_all":
+            setattr(parent, attr, _FlashInferNVFP4Linear(linear, **master_options))
+            return
+        if not use_te:
+            return
         te_linear = _TERwkv7sLinear(
             linear.in_features,
             linear.out_features,
             bias=False,
             params_dtype=linear.weight.dtype,
             device=linear.weight.device,
-            precision=fp8_or_bf16,
+            precision=dense_precision,
         )
         te_linear.register_load_state_dict_pre_hook(_load_te_extra_state)
         if copy_weights and linear.weight.device.type != "meta":
@@ -979,17 +1515,16 @@ def _replace_with_te_projections(
             _swap(layer.linear_attn, name)
         for name in ("up_proj", "down_proj"):
             _swap(layer.mlp.shared_experts, name)
-        layer.mlp.experts = _TERwkv7sExperts(
+        if not use_flashinfer and not use_te:
+            layer.mlp.experts = _NativeRwkv7sExperts(layer.mlp.experts, **transport)
+            continue
+        backend = _FlashInferNVFP4Experts if use_flashinfer else _TERwkv7sExperts
+        layer.mlp.experts = backend(
             layer.mlp.experts,
-            up_precision=precision if edge <= i < len(layers) - edge else fp8_or_bf16,
-            down_precision=fp8_or_bf16,
-            copy_weights=copy_weights,
-            ep_group=ep_group,
-            ep_all_to_all_fp8=ep_all_to_all_fp8,
-            ep_all_to_all_fp8_combine=ep_all_to_all_fp8_combine,
-            intra_group=intra_group,
-            inter_group=inter_group,
-            ep_overlap_chunks=model_config.ep_overlap_chunks,
+            up_precision=precision if edge <= i < len(layers) - edge else dense_precision,
+            down_precision=dense_precision,
+            **transport,
+            **(master_options if use_flashinfer else {"copy_weights": copy_weights}),
         )
 
 
@@ -1045,6 +1580,7 @@ def _rwkv7s_ep_feed_forward(
         return mlp.shared_experts(rows.to(mlp.x_k.dtype)).to(dtype).contiguous()
 
     experts = cast(_Rwkv7sEPExperts, mlp.experts)
+    shared_out: torch.Tensor
     if experts.use_chunked_dispatch(flat):
         shared_chunks: list[torch.Tensor] = []
 
@@ -1054,7 +1590,6 @@ def _rwkv7s_ep_feed_forward(
         routed_out = experts(flat, topk_indices, topk_weights, run_shared_chunk=run_shared_chunk)
         shared_out = torch.cat(shared_chunks)
     else:
-        shared_out: torch.Tensor
 
         def run_shared() -> None:
             nonlocal shared_out
@@ -1108,6 +1643,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         model_config.validate_low_precision()
 
         self.ep_size = model_config.expert_model_parallel_size
+        self.pg_collection = pg_collection
         subgroup_size = model_config.resolved_ep_hierarchical_group_size(self.ep_size)
         self.ep_group = None
         self.ep_intra_group: dist.ProcessGroup | None = None
@@ -1168,11 +1704,14 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         self.router_bias_update_rate = model_config.router_bias_update_rate
         self._router_expert_counts: list[torch.Tensor | None] = [None] * len(self.hf.model.layers)
 
+        self.wkv_checkpoint_interval = model_config.wkv_checkpoint_interval
+        self._checkpoint_layers = model_config.checkpoint_strategy == "all" and model_config.checkpoint_layers
+        self._checkpoint_context_fn = partial(_checkpoint_contexts, self.wkv_checkpoint_interval)
         self._configure_replica(
             model_config,
             pg_collection,
             share_embeddings_and_output_weights=bool(hf_config.tie_word_embeddings),
-            checkpointing_kwargs={"context_fn": _checkpoint_contexts} if self.router_bias_update_rate else None,
+            checkpointing_kwargs={"context_fn": self._checkpoint_context_fn},
         )
         if model_config.freeze_inactive_modules:
             self._freeze_inactive_modules()
@@ -1182,23 +1721,15 @@ class RWKV7SModel(_RWKV7ReplicaBase):
     def _configure_projections(self, model_config: RWKV7SModelConfig) -> None:
         _mark_rwkv7s_fp32_tensors(self.hf)
         convert_module_to_dtype_except_fp32_marked(self.hf, torch.bfloat16)
-        if model_config.use_te_projections:
+        if model_config.use_te_projections or model_config.use_flashinfer_grouped_experts or self.ep_group is not None:
             _replace_with_te_projections(
-                self.hf, model_config, self.ep_group, intra_group=self.ep_intra_group, inter_group=self.ep_inter_group
+                self.hf,
+                model_config,
+                self.ep_group,
+                intra_group=self.ep_intra_group,
+                inter_group=self.ep_inter_group,
+                dp_group=self._data_parallel_group() if model_config.shard_frozen_bf16_master else None,
             )
-        elif self.ep_group is not None:
-            ep_all_to_all_fp8 = model_config.resolved_ep_all_to_all_fp8()
-            ep_all_to_all_fp8_combine = model_config.resolved_ep_all_to_all_fp8_combine()
-            for layer in self.hf.model.layers:
-                layer.mlp.experts = _NativeRwkv7sExperts(
-                    layer.mlp.experts,
-                    self.ep_group,
-                    ep_all_to_all_fp8=ep_all_to_all_fp8,
-                    ep_all_to_all_fp8_combine=ep_all_to_all_fp8_combine,
-                    intra_group=self.ep_intra_group,
-                    inter_group=self.ep_inter_group,
-                    ep_overlap_chunks=model_config.ep_overlap_chunks,
-                )
 
     def _data_parallel_group(self) -> dist.ProcessGroup | None:
         group = getattr(self.pg_collection, "dp", None)
@@ -1213,7 +1744,14 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         metadata: dict[str, Any] | None = None,
     ) -> ShardedStateDict:
         """Store expert shards using global expert coordinates and expert-DP replicas."""
-        if self.ep_size == 1:
+        master_groups = {
+            f"{path}.{name}": module.master_group
+            for path, module in self.named_modules()
+            if isinstance(module, (_FlashInferNVFP4Linear, _FlashInferNVFP4Experts))
+            and module.master_group is not None
+            for name in module.master_names
+        }
+        if self.ep_size == 1 and not master_groups:
             return super().sharded_state_dict(prefix, sharded_offsets, metadata)
 
         dp_group = self._data_parallel_group()
@@ -1227,7 +1765,17 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             if name.endswith("_extra_state"):
                 continue
             key = prefix + name
-            if ".mlp.experts." not in name:
+            if name in master_groups:
+                group = master_groups[name]
+                state[key] = ShardedTensor.from_rank_offsets(
+                    key,
+                    param,
+                    *sharded_offsets,
+                    (len(sharded_offsets), group.rank(), group.size()),
+                    replica_id=(0, 0, 0),
+                    prepend_axis_num=len(sharded_offsets),
+                )
+            elif self.ep_size == 1 or ".mlp.experts." not in name:
                 state[key] = make_sharded_tensor_for_checkpoint(
                     param, key, prepend_offsets=sharded_offsets, replica_id=dp_replica, dp_cp_group=dp_group
                 )
@@ -1276,7 +1824,10 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             ) -> None:
                 if not self.training or not torch.is_grad_enabled() or _RECOMPUTING.get():
                     return
-                counts = torch.bincount(outputs[2].reshape(-1), minlength=num_experts)[:num_experts].to(torch.float32)
+                ids = outputs[2].reshape(-1).long()
+                counts = torch.zeros(num_experts + 1, dtype=torch.float32, device=ids.device)
+                counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=counts.dtype))
+                counts = counts[:num_experts]
                 prev = self._router_expert_counts[idx]
                 self._router_expert_counts[idx] = counts if prev is None else prev + counts
 
@@ -1285,7 +1836,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
     @torch.no_grad()
     def merge_lora(self) -> None:
         """Merge dense and grouped expert LoRA/NoRA adapters into base weights."""
-        from megatron.bridge.peft.rwkv7 import _expert_weight, _RWKV7SGroupedLoRA
+        from megatron.bridge.peft.rwkv7 import _RWKV7SGroupedLoRA
 
         super().merge_lora()
         for layer in self.hf.model.layers:
@@ -1294,10 +1845,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
                 lora = getattr(experts, f"{name}_lora", None)
                 if not isinstance(lora, _RWKV7SGroupedLoRA):
                     continue
-                projection = getattr(experts, f"{name}_proj")
-                for i in range(lora.local_num_experts):
-                    weight = _expert_weight(projection, i)
-                    weight.copy_((weight.float() + lora.delta_weight(i)).to(weight.dtype))
+                lora.merge_into(experts, name, torch.Tensor.add_)
                 setattr(experts, f"{name}_lora", None)
 
     @torch.no_grad()
@@ -1360,54 +1908,67 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         if attention_mask is not None and attention_mask.ndim != 2:
             raise ValueError("Set dataset.create_attention_mask=False for RWKV7S.")
 
-        if labels is not None and self.hf.config.train_autodeco:
-            if self.infctx_chunk_size:
-                raise ValueError("Standalone AutoDeco training does not support infctx chunking.")
-            effective_labels = _mask_labels(labels, loss_mask)
-            outputs = self.hf(
-                input_ids=input_ids,
-                inputs_embeds=inputs_embeds,
-                position_ids=position_ids,
-                attention_mask=attention_mask,
-                labels=effective_labels,
-                shift_labels=effective_labels,
-                use_cache=False,
-                rosa_ids=rosa_ids,
-                cu_seq_lens_q=cu_seq_lens_q,
-            )
-            return self._broadcast_scalar_loss(outputs.loss, labels, loss_mask)
-
-        if self.infctx_chunk_size and labels is not None:
-            if input_ids is None or inputs_embeds is not None or attention_mask is not None:
-                raise ValueError("State-passing training accepts unpacked token IDs with no padding mask.")
-            if rosa_ids is None:
-                from transformers.models.rwkv7s.modeling_rwkv7s import compute_rwkv7s_rosa_ids
-
-                rosa_ids = compute_rwkv7s_rosa_ids(input_ids)
-            else:
-                rosa_ids = rosa_ids.to(device=input_ids.device)
-            losses: list[torch.Tensor] = []
-            states: tuple[torch.Tensor, ...] = ()
-            for start in range(0, input_ids.shape[1], self.infctx_chunk_size):
-                end = start + self.infctx_chunk_size
-                args = (
-                    input_ids[:, start:end],
-                    labels[:, start:end],
-                    rosa_ids[:, start:end],
-                    *states,
+        interval = self.wkv_checkpoint_interval
+        with _wkv_context(interval) if not self._checkpoint_layers and interval != 16 else nullcontext():
+            if labels is not None and self.hf.config.train_autodeco:
+                if self.infctx_chunk_size:
+                    raise ValueError("Standalone AutoDeco training does not support infctx chunking.")
+                effective_labels = _mask_labels(labels, loss_mask)
+                outputs = self.hf(
+                    input_ids=input_ids,
+                    inputs_embeds=inputs_embeds,
+                    position_ids=position_ids,
+                    attention_mask=attention_mask,
+                    labels=effective_labels,
+                    shift_labels=effective_labels,
+                    use_cache=False,
+                    rosa_ids=rosa_ids,
+                    cu_seq_lens_q=cu_seq_lens_q,
                 )
-                if self.checkpoint_infctx and torch.is_grad_enabled():
-                    loss, *next_states = checkpoint(
-                        self._forward_chunk, *args, use_reentrant=False, context_fn=_checkpoint_contexts
-                    )
-                else:
-                    loss, *next_states = self._forward_chunk(*args)
-                losses.append(loss)
-                states = tuple(state.detach() if self.detach_infctx_state else state for state in next_states)
-            return torch.cat(losses, dim=1)
+                return self._broadcast_scalar_loss(outputs.loss, labels, loss_mask)
 
-        if labels is not None:
-            outputs = self.hf.model(
+            if self.infctx_chunk_size and labels is not None:
+                if input_ids is None or inputs_embeds is not None or attention_mask is not None:
+                    raise ValueError("State-passing training accepts unpacked token IDs with no padding mask.")
+                if rosa_ids is None:
+                    from transformers.models.rwkv7s.modeling_rwkv7s import compute_rwkv7s_rosa_ids
+
+                    rosa_ids = compute_rwkv7s_rosa_ids(input_ids)
+                else:
+                    rosa_ids = rosa_ids.to(device=input_ids.device)
+                losses: list[torch.Tensor] = []
+                states: tuple[torch.Tensor, ...] = ()
+                for start in range(0, input_ids.shape[1], self.infctx_chunk_size):
+                    end = start + self.infctx_chunk_size
+                    args = (
+                        input_ids[:, start:end],
+                        labels[:, start:end],
+                        rosa_ids[:, start:end],
+                        *states,
+                    )
+                    if self.checkpoint_infctx and torch.is_grad_enabled():
+                        loss, *next_states = checkpoint(
+                            self._forward_chunk, *args, use_reentrant=False, context_fn=self._checkpoint_context_fn
+                        )
+                    else:
+                        loss, *next_states = self._forward_chunk(*args)
+                    losses.append(loss)
+                    states = tuple(state.detach() if self.detach_infctx_state else state for state in next_states)
+                return torch.cat(losses, dim=1)
+
+            if labels is not None:
+                outputs = self.hf.model(
+                    input_ids=input_ids,
+                    inputs_embeds=inputs_embeds,
+                    position_ids=position_ids,
+                    attention_mask=attention_mask,
+                    use_cache=False,
+                    rosa_ids=rosa_ids,
+                    cu_seq_lens_q=cu_seq_lens_q,
+                )
+                return self._head_loss(outputs.last_hidden_state, labels)
+
+            return self.hf(
                 input_ids=input_ids,
                 inputs_embeds=inputs_embeds,
                 position_ids=position_ids,
@@ -1415,18 +1976,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
                 use_cache=False,
                 rosa_ids=rosa_ids,
                 cu_seq_lens_q=cu_seq_lens_q,
-            )
-            return self._head_loss(outputs.last_hidden_state, labels)
-
-        return self.hf(
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-            position_ids=position_ids,
-            attention_mask=attention_mask,
-            use_cache=False,
-            rosa_ids=rosa_ids,
-            cu_seq_lens_q=cu_seq_lens_q,
-        ).logits.float()
+            ).logits.float()
 
     @staticmethod
     def _broadcast_scalar_loss(

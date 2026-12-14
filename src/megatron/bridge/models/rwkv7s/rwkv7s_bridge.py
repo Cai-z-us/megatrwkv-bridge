@@ -23,7 +23,7 @@ from megatron.bridge.models.conversion.model_bridge import (
 from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec, ReplicatedMapping
 from megatron.bridge.models.conversion.utils import unwrap_model
 from megatron.bridge.models.rwkv7.rwkv7_bridge import RWKV7Bridge
-from megatron.bridge.models.rwkv7s.modeling_rwkv7s import RWKV7SModel
+from megatron.bridge.models.rwkv7s.modeling_rwkv7s import RWKV7SModel, _gather_master_rows, _local_master_rows
 from megatron.bridge.models.rwkv7s.rwkv7s_config import RWKV7SModelConfig
 from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.bridge.peft.rwkv7 import _lora_delta_weight, _RWKV7SGroupedLoRA
@@ -47,7 +47,24 @@ _RWKV7S_MLP_PARAMS = (
 )
 
 
-class _ReplicatedExpertMapping(ReplicatedMapping):
+class _RWKV7SMapping(ReplicatedMapping):
+    """Convert a DP-partitioned frozen master one projection at a time."""
+
+    def hf_to_megatron(self, hf_weights: torch.Tensor, megatron_module: torch.nn.Module) -> torch.Tensor:
+        """Select the local master rows before transferring the tensor."""
+        group = getattr(megatron_module, "master_group", None)
+        return super().hf_to_megatron(_local_master_rows(hf_weights, group), megatron_module)
+
+    def megatron_to_hf(
+        self, megatron_weights: torch.Tensor | None, megatron_module: torch.nn.Module | None
+    ) -> dict[str, torch.Tensor]:
+        """Reassemble the full BF16 weight before adapter merging and EP export."""
+        if megatron_weights is not None:
+            megatron_weights = _gather_master_rows(megatron_weights, getattr(megatron_module, "master_group", None))
+        return super().megatron_to_hf(megatron_weights, megatron_module)
+
+
+class _ReplicatedExpertMapping(_RWKV7SMapping):
     """Map local expert weights to the packed HF bank, with replication over ETP."""
 
     export_adapter: _RWKV7SGroupedLoRA | None = None
@@ -69,12 +86,12 @@ class _ReplicatedExpertMapping(ReplicatedMapping):
             weights = weights[extract_expert_number_from_param(self.megatron_param)]
         return super().hf_to_megatron(weights, megatron_module)
 
-    def megatron_to_hf(
-        self, megatron_weights: torch.Tensor | None, megatron_module: torch.nn.Module | None
+    def gather_from_ep_ranks(
+        self, megatron_weights: torch.Tensor, megatron_module: torch.nn.Module | None, hf_param_name: str
     ) -> dict[str, torch.Tensor]:
         """Merge the local expert slice before the existing EP gather."""
         adapter = self.export_adapter
-        if adapter is not None and megatron_weights is not None:
+        if adapter is not None:
             a, b = adapter.lora_A, adapter.lora_B
             if isinstance(a, DTensor):
                 from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
@@ -95,15 +112,6 @@ class _ReplicatedExpertMapping(ReplicatedMapping):
                 for index in range(adapter.local_num_experts):
                     merged[index] = merge(megatron_weights[index], index)
                 megatron_weights = merged
-        return super().megatron_to_hf(megatron_weights, megatron_module)
-
-    def gather_from_ep_ranks(
-        self,
-        megatron_weights: torch.Tensor,
-        megatron_module: torch.nn.Module | None,
-        hf_param_name: str,
-    ) -> dict[str, torch.Tensor]:
-        """Gather TE matrices for grouped export or concatenate BF16 expert slices."""
         if self.is_grouped_export or self.ep_size == 1:
             return super().gather_from_ep_ranks(megatron_weights, megatron_module, hf_param_name)
         shards = [torch.empty_like(megatron_weights) for _ in range(self.ep_size)]
@@ -212,7 +220,7 @@ class RWKV7SBridge(RWKV7Bridge):
         for head in ("autodeco.temp_fc1", "autodeco.temp_fc2", "autodeco.top_p_fc1", "autodeco.top_p_fc2"):
             names.extend(f"{head}.{param}" for param in ("weight", "bias"))
         return MegatronMappingRegistry(
-            *(ReplicatedMapping(megatron_param=f"hf.{name}", hf_param=name) for name in names),
+            *(_RWKV7SMapping(megatron_param=f"hf.{name}", hf_param=name) for name in names),
             *(_ReplicatedExpertMapping(megatron_param=f"hf.{name}", hf_param=name) for name in expert_names),
             *(_ReplicatedExpertMapping(megatron_param=f"hf.{name}.weight*", hf_param=name) for name in expert_names),
         )

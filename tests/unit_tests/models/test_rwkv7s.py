@@ -12,7 +12,8 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -31,11 +32,14 @@ from transformers import Rwkv7sConfig, Rwkv7sForCausalLM
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.conversion.utils import persistent_buffers
 from megatron.bridge.models.rwkv7s import RWKV7SBridge, RWKV7SModel, RWKV7SModelBuilder, RWKV7SModelConfig
+from megatron.bridge.models.rwkv7s import modeling_rwkv7s as modeling
 from megatron.bridge.models.rwkv7s.modeling_rwkv7s import (
     _checkpoint_contexts,
     _CombineAllToAll,
     _DispatchAllToAll,
     _ep_subgroups,
+    _FlashInferNVFP4Experts,
+    _FlashInferNVFP4Linear,
     _has_triton_fp8,
     _NativeRwkv7sExperts,
     _pack_fp8_rows,
@@ -45,7 +49,9 @@ from megatron.bridge.models.rwkv7s.modeling_rwkv7s import (
 from megatron.bridge.peft.rwkv7 import (
     HAVE_TE_GROUPED_LINEAR,
     RWKV7SLoRA,
+    _grouped_lora_wgrad,
     _RWKV7SGroupedLoRA,
+    _SM120GroupedLoRAFunction,
     merge_and_reset_lora_adapters,
     stochastic_round_to_bf16,
 )
@@ -410,10 +416,86 @@ def _rwkv7s_ep_worker(rank, rendezvous, hf_config):
         _check_ep_feed_forward(group, hf_config)
         singleton = [dist.new_group([peer]) for peer in range(group.size())][rank]
         _check_ep_grouped_export(group, singleton, hf_config, use_te=False)
+        _check_ep_grouped_export(group, singleton, hf_config, use_te=False, use_flashinfer=True)
+        _check_dp_frozen_masters(group, singleton, hf_config)
         if HAVE_TE_GROUPED_LINEAR and torch.cuda.is_available():
             _check_ep_grouped_export(group, singleton, hf_config, use_te=True)
     finally:
         dist.destroy_process_group()
+
+
+@torch.no_grad()
+def _check_dp_frozen_masters(group, singleton, hf_config):
+    groups = ProcessGroupCollection(dp=group, ep=singleton, pp=singleton, tp=singleton, expt_tp=singleton)
+    cfg = replace(
+        _native_bf16_config(hf_config),
+        low_precision_mode="nvfp4_all",
+        use_flashinfer_grouped_experts=True,
+        prepack_frozen_weights=True,
+        shard_frozen_bf16_master=True,
+    )
+    torch.manual_seed(91)
+    model = RWKV7SModel(cfg, groups)
+    full = RWKV7SModel(replace(cfg, shard_frozen_bf16_master=False), groups)
+    model.load_state_dict(full.state_dict())
+    for replica in (model, full):
+        torch.manual_seed(97)
+        RWKV7SLoRA(dim=4, expert_dim=4, use_nora=True)(replica)
+        _fill_lora_b(replica)
+    state = model.sharded_state_dict()
+    for suffix in ("linear_attn.r_proj.base_layer.weight", "mlp.experts.up_proj", "mlp.experts.down_proj"):
+        key = "hf.model.layers.0." + suffix
+        weight = full.get_parameter(key)
+        torch.testing.assert_close(model.get_parameter(key), weight.chunk(2)[group.rank()])
+        assert state[key].global_shape == weight.shape
+        assert state[key].global_offset[0] == group.rank() * weight.size(0) // 2
+        assert state[key].replica_id == (0, 0, 0)
+    adapter = state["hf.model.layers.0.mlp.experts.up_lora.lora_A"]
+    assert adapter.global_shape[0] == hf_config.num_experts and adapter.replica_id[-1] == group.rank()
+
+    bridge = AutoBridge.from_hf_config(hf_config)
+
+    def export(replica):
+        tasks = RWKV7SBridge().build_conversion_tasks(hf_config, [replica])
+        return dict(bridge.export_hf_weights([replica], show_progress=False, conversion_tasks=tasks))
+
+    expected = export(full)
+    torch.testing.assert_close(export(model), expected, rtol=0, atol=0)
+    _, reference_stats = merge_and_reset_lora_adapters(full, stochastic_rounding=False)
+
+    def fake_pack(matrix):
+        # Encode a sample of the master in each compact tensor to check gather order.
+        codes = matrix.contiguous().view(torch.uint8)
+        return codes[..., 1::4].contiguous(), codes[..., 1::32].contiguous(), matrix.float().abs().amax().view(1)
+
+    experts = model.hf.model.layers[0].mlp.experts
+    assert experts.master_group is group
+    with (
+        patch.object(experts, "_uses_nvfp4", return_value=True),
+        patch.object(modeling, "_flashinfer_op", return_value=None),
+        patch.object(modeling, "_quantize_nvfp4_activations", side_effect=fake_pack),
+    ):
+        _, actual_stats = merge_and_reset_lora_adapters(model, stochastic_rounding=False)
+        assert actual_stats == pytest.approx(reference_stats, rel=1e-5)
+        torch.testing.assert_close(export(model), expected, rtol=0, atol=0)
+        torch.testing.assert_close(experts.up_fp4, fake_pack(expected["model.layers.0.mlp.experts.up_proj"])[0])
+
+        # Exercise in-place export with nonzero deltas and populated execution caches.
+        torch.manual_seed(101)
+        _fill_lora_b(model)
+        expected = export(model)
+        model.merge_lora()
+    assert not any("lora_" in name for name, _ in model.named_parameters())
+    merged = export(model)
+    torch.testing.assert_close(merged, expected, rtol=0, atol=0)
+    Rwkv7sForCausalLM(hf_config).load_state_dict(merged, strict=True)
+    for name in ("up", "down"):
+        weight = expected[f"model.layers.0.mlp.experts.{name}_proj"]
+        for prefix, matrix in ((name, weight), (f"{name}_t", weight.mT)):
+            codes, scales, alpha = modeling._packed_weight(experts, prefix)
+            torch.testing.assert_close((codes, scales), fake_pack(matrix)[:2])
+            maxima = torch.stack([shard.abs().float().amax() for shard in matrix.chunk(group.size())])
+            torch.testing.assert_close(alpha, maxima.repeat_interleave(weight.size(0) // group.size()))
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo for CPU expert parallelism")
@@ -422,13 +504,25 @@ def test_expert_parallel_collectives_and_feed_forward(hf_config, tmp_path):
 
 
 @torch.no_grad()
-def _check_ep_grouped_export(group, singleton, hf_config, *, use_te):
+def _check_ep_grouped_export(group, singleton, hf_config, *, use_te, use_flashinfer=False):
     torch.manual_seed(89)
     cfg = replace(_native_bf16_config(hf_config), use_te_projections=use_te)
+    if use_flashinfer:
+        cfg = replace(
+            cfg,
+            low_precision_mode="nvfp4_all",
+            use_flashinfer_grouped_experts=True,
+            prepack_frozen_weights=True,
+            shard_frozen_bf16_master=True,
+        )
     cfg.expert_model_parallel_size = group.size()
     cfg.use_cpu_initialization = True
-    groups = ProcessGroupCollection(ep=group, pp=singleton, tp=singleton, expt_tp=singleton)
+    groups = ProcessGroupCollection(ep=group, dp=group, pp=singleton, tp=singleton, expt_tp=singleton)
     model = RWKV7SModel(cfg, groups)
+    if use_flashinfer:
+        block = model.hf.model.layers[0]
+        assert block.mlp.experts.master_group is None
+        assert block.linear_attn.r_proj.master_group is group
     RWKV7SLoRA(dim=4, expert_dim=4, use_nora=True)(model)
     adapter = model.hf.model.layers[0].mlp.experts.up_lora
     initial = [torch.empty_like(adapter.lora_A) for _ in range(group.size())]
@@ -555,6 +649,17 @@ def test_fp8_wire_packing(num_rows, width):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_gather_routes_accumulates_bf16_grad_in_fp32():
+    pytest.importorskip("triton")
+    x = torch.zeros(2, 129, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    indices = torch.tensor([0, 1, 0, 1, 0, 1], device=x.device)
+    rows, _ = modeling._gather_routes(x, indices)
+    grad = x.new_tensor([256, 512, 1, 1, -256, -512])[:, None].expand_as(rows)
+    rows.backward(grad)
+    torch.testing.assert_close(x.grad, torch.ones_like(x), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_triton_fp8_wire_packing(dtype):
     if not _has_triton_fp8(torch.device("cuda")):
@@ -570,24 +675,37 @@ def test_triton_fp8_wire_packing(dtype):
     torch.testing.assert_close(restored.cpu(), expected, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-@pytest.mark.parametrize(("need_local", "need_weights"), [(True, True), (False, True), (True, False)])
-@pytest.mark.parametrize("num_routes", [0, 9])
-def test_triton_weighted_precombine_backward(need_local, need_weights, num_routes):
-    pytest.importorskip("triton")
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA"))],
+)
+@pytest.mark.parametrize(
+    ("dtype", "num_routes", "need_local", "need_weights"),
+    [
+        (torch.float32, 43, True, True),
+        (torch.bfloat16, 0, True, True),
+        (torch.bfloat16, 9, True, True),
+        (torch.bfloat16, 9, False, True),
+        (torch.bfloat16, 9, True, False),
+    ],
+)
+def test_weighted_precombine_fp32_reference(device, dtype, num_routes, need_local, need_weights):
+    if device == "cuda":
+        pytest.importorskip("triton")
     generator = torch.Generator().manual_seed(26)
-    rows = torch.randn(513, num_routes, generator=generator).T.to(torch.bfloat16)
-    weights = torch.rand(num_routes, generator=generator)
-    indices = torch.arange(num_routes) % 3
-    upstream = torch.randn(513, 3, generator=generator).T.to(torch.bfloat16)
-    grads = []
-    for device in ("cpu", "cuda"):
-        x = rows.to(device).detach().requires_grad_(need_local)
-        w = weights.to(device).detach().requires_grad_(need_weights)
-        out = _WeightedPreCombine.apply(x, w, indices.to(device), 3)
-        out.backward(upstream.to(device))
-        grads.append([tensor.grad.cpu() for tensor in (x, w) if tensor.requires_grad])
-    torch.testing.assert_close(grads[0], grads[1], rtol=1e-5, atol=1e-6)
+    x = torch.randn(513, num_routes, generator=generator).T.to(dtype).requires_grad_(need_local)
+    w = torch.rand(num_routes, generator=generator, requires_grad=need_weights)
+    indices = torch.arange(num_routes) % 5
+    dy = torch.randn(513, 7, generator=generator).T.to(dtype)
+    reference = torch.zeros(7, 513).index_add(0, indices, x.float() * w[:, None]).to(dtype)
+    reference.backward(dy)
+    rows, weights = (t.detach().to(device).requires_grad_(t.requires_grad) for t in (x, w))
+    actual = _WeightedPreCombine.apply(rows, weights, indices.to(device), 7)
+    actual.backward(dy.to(device))
+    torch.testing.assert_close(actual.cpu(), reference, atol=1e-4, rtol=0)
+    for inp, ref in ((rows, x), (weights, w)):
+        if ref.requires_grad:
+            torch.testing.assert_close(inp.grad.cpu(), ref.grad, atol=1e-4, rtol=1e-5)
 
 
 def test_weight_mapping_covers_every_hf_parameter_and_buffer(hf_config):
@@ -799,6 +917,7 @@ def test_grouped_lora_backward_with_empty_experts(device):
     assert adapter(rows, offsets=offsets).count_nonzero() == 0
     _fill_lora_b(adapter)
     out = adapter(rows, offsets=offsets)
+    torch.testing.assert_close(out, adapter(rows, m_indptr=offsets.int()), rtol=0, atol=0)
     expected = torch.cat(
         [
             F.linear(F.linear(rows[start:end], adapter.effective_a()[i].to(rows.dtype)), adapter.lora_B[i])
@@ -815,6 +934,129 @@ def test_grouped_lora_backward_with_empty_experts(device):
     adapter(rows[:0], splits=[0, 0, 0]).sum().backward()
     for param in adapter.parameters():
         assert param.grad is not None and not param.grad.count_nonzero()
+
+
+@pytest.fixture
+def sm120_flashinfer():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (12, 0):
+        pytest.skip("Requires SM120+")
+    pytest.importorskip("triton")
+    return pytest.importorskip("flashinfer")
+
+
+@pytest.mark.parametrize("rank", [8, 16, 32])
+@pytest.mark.parametrize("use_nora", [False, True])
+def test_sm120_grouped_lora(sm120_flashinfer, rank, use_nora):
+    torch.manual_seed(37)
+    adapter = _RWKV7SGroupedLoRA(
+        4, in_features=128, out_features=64, dim=rank, alpha=rank * 2, use_nora=use_nora, device=torch.device("cuda")
+    )
+    _fill_lora_b(adapter)
+    x = torch.randn(53, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    ptr = torch.tensor([0, 5, 5, 53, 53], device=x.device, dtype=torch.int32)
+    with patch.object(_SM120GroupedLoRAFunction, "apply", wraps=_SM120GroupedLoRAFunction.apply) as grouped:
+        out = adapter(x, m_indptr=ptr)
+    grouped.assert_called_once()
+    dy = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (x, *adapter.parameters()), dy)
+    a = adapter.effective_a().to(x.dtype)
+    ref = (
+        torch.cat(
+            [
+                F.linear(F.linear(x[:5], a[0]), adapter.lora_B[0]),
+                F.linear(F.linear(x[5:], a[2]), adapter.lora_B[2]),
+            ]
+        )
+        * adapter.scaling
+    )
+    expected = torch.autograd.grad(ref, (x, *adapter.parameters()), dy)
+    torch.testing.assert_close(out, ref, atol=0.002, rtol=0.02)
+    torch.testing.assert_close(grads, expected, atol=0.005, rtol=0.02)
+    for grad in grads[1:]:
+        assert grad[1::2].count_nonzero() == 0
+    dh = torch.randn(53, rank, device="cuda", dtype=x.dtype)
+    wg = _grouped_lora_wgrad(dh, x, ptr)
+    torch.testing.assert_close(wg[2], (dh[5:].float().T @ x[5:].float()).to(x.dtype))
+    assert not wg[1::2].count_nonzero()
+    empty = adapter(x[:0], m_indptr=torch.zeros_like(ptr))
+    assert all(not g.count_nonzero() for g in torch.autograd.grad(empty.sum(), (x, *adapter.parameters())))
+
+
+@pytest.mark.parametrize("backend", ["auto", "b12x"])
+def test_sm120_nvfp4_dense(sm120_flashinfer, backend):
+    if backend == "b12x":
+        pytest.importorskip("cutlass.cute")
+    linear = torch.nn.Linear(128, 256, bias=False, device="cuda", dtype=torch.bfloat16)
+    module = _FlashInferNVFP4Linear(linear).requires_grad_(False)
+    weight = torch.eye(128, device="cuda", dtype=torch.bfloat16).repeat(2, 1)
+    module.load_state_dict({"weight": weight})
+    assert module.w_fp4.shape == (256, 64) and module.wt_fp4.shape == (128, 128)
+    assert list(module.state_dict()) == ["weight"]
+    # SM121 auto excludes b12x, so exercise both using the same packed rows.
+    lookup = modeling._flashinfer_op
+
+    def mm_fp4(*args, **kwargs):
+        assert kwargs.pop("backend") == "auto"
+        return sm120_flashinfer.mm_fp4(*args, backend=backend, **kwargs)
+
+    gemm = Mock(side_effect=mm_fp4)
+    x = torch.randn(1, 4099, 128, device="cuda", dtype=weight.dtype).sign().requires_grad_()
+    with patch.object(modeling, "_flashinfer_op", side_effect=lambda name: gemm if name == "mm_fp4" else lookup(name)):
+        y = module(x)
+        dy = torch.randn_like(y).sign()
+        y.backward(dy)
+    assert gemm.call_count == 2
+    torch.testing.assert_close(y, F.linear(x, weight), rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, dy @ weight, rtol=0, atol=0)
+    module.load_state_dict({"weight": -weight})
+    torch.testing.assert_close(module(x), -y)
+    module.weight.requires_grad_(True)
+    module(x).sum().backward()
+    assert module.weight.grad is not None
+
+
+@pytest.mark.parametrize("down_precision", ["nvfp4_all", "fp8"])
+def test_sm120_nvfp4_grouped(sm120_flashinfer, down_precision):
+    from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
+
+    cfg = Rwkv7sConfig(hidden_size=128, moe_intermediate_size=128, num_experts=4, num_experts_per_tok=2)
+    bank = Rwkv7sExperts(cfg).to(device="cuda", dtype=torch.bfloat16)
+    experts = _FlashInferNVFP4Experts(bank, down_precision=down_precision).requires_grad_(False)
+    eye = torch.eye(128, device="cuda", dtype=torch.bfloat16)
+    up = torch.stack([eye.roll(i * 16, 0) for i in range(4)])
+    down = torch.stack([eye.roll(i + 1, 0) for i in range(4)])
+    experts.load_state_dict({"up_proj": up, "down_proj": down})
+    assert experts.up_fp4.shape == (4, 128, 64) and experts.up_t_sf.shape == (4, 128, 8)
+    assert (experts.down_fp4 is None) == (down_precision == "fp8")
+    assert set(experts.state_dict()) == {"up_proj", "down_proj"}
+    ids = torch.tensor([0] * 3 + [2] * 131 + [3] * 5, device="cuda")
+    # Powers of two keep both quantization stages exact while changing the scale of every block.
+    block = torch.arange(len(ids), device="cuda")[:, None] + torch.arange(8, device="cuda")
+    x = (2.0 ** -(block % 4)).repeat_interleave(16, dim=1).to(eye.dtype).requires_grad_()
+    result = experts._run_local(x, ids)
+    ref = torch.bmm(up[ids], x.unsqueeze(2)).relu().square()
+    ref = torch.bmm(down[ids], ref).squeeze(2)
+    torch.testing.assert_close(result, ref)
+    torch.testing.assert_close(torch.autograd.grad(result.sum(), x), torch.autograd.grad(ref.sum(), x))
+    assert experts._run_local(x[:0], ids[:0]).shape == (0, 128)
+    routes = torch.tensor([[0, 2], [3, 4], [4, 4]], device="cuda")
+    weights = torch.ones(3, 2, device="cuda", requires_grad=True)
+    tokens = x[:3].detach().clone()
+    tokens[-1].fill_(1e6)
+    tokens.requires_grad_()
+    output = experts(tokens, routes, weights)
+    expected = torch.stack(
+        [
+            x[0].square().roll(1) + x[0].square().roll(35),
+            x[1].square().roll(52),
+            torch.zeros_like(x[2]),
+        ]
+    )
+    torch.testing.assert_close(output, expected)
+    output.sum().backward()
+    assert not tokens.grad[-1].count_nonzero() and not weights.grad[routes == 4].count_nonzero()
+    experts.load_state_dict({"up_proj": -up, "down_proj": down})
+    assert not experts._run_local(x, ids).count_nonzero()
 
 
 def test_stochastic_bf16_rounding_expected_value_and_seed():
@@ -983,10 +1225,7 @@ def test_native_adapter_export(hf_config, tmp_path, use_nora):
     model = RWKV7SModel(_native_bf16_config(hf_config), Mock())
     peft = RWKV7SLoRA(dim=4, alpha=8, use_nora=use_nora)
     peft(model)
-    with torch.no_grad():
-        for name, parameter in model.named_parameters():
-            if ".lora_B." in name:
-                parameter.normal_(std=0.1)
+    _fill_lora_b(model, std=0.1)
     expected = {
         name.removeprefix("hf.").replace(".default.", "."): parameter
         for name, parameter in model.named_parameters()
@@ -1020,10 +1259,8 @@ def test_native_merged_export_includes_buffers_and_fp32(hf_config, use_nora):
         for name, tensor in list(model.hf.named_parameters()) + list(persistent_buffers(model.hf))
     }
     RWKV7SLoRA(dim=4, alpha=8, use_nora=use_nora)(model)
+    _fill_lora_b(model, std=0.1)
     with torch.no_grad():
-        for name, parameter in model.named_parameters():
-            if ".lora_B." in name:
-                parameter.normal_(std=0.1)
         for name, module in model.hf.named_modules():
             if not hasattr(module, "lora_A"):
                 continue
@@ -1077,6 +1314,150 @@ def test_sso_te_expert_weights(projection):
     assert rwkv7s_sso_param_group("hf.model.layers.12.mlp.gate.weight") == "adamw"
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("low_precision_mode", "fp4"),
+        ("low_precision_edge_layers", -1),
+        ("use_flashinfer_grouped_experts", 1),
+        ("prepack_frozen_weights", None),
+        ("shard_frozen_bf16_master", 0),
+        ("shard_frozen_bf16_master", True),
+        ("checkpoint_strategy", "layers"),
+        ("wkv_checkpoint_interval", 8),
+        ("wkv_checkpoint_interval", 16.0),
+        ("ep_all_to_all_fp8", 1),
+        ("ep_all_to_all_fp8_combine", 1),
+        ("ep_hierarchical_group_size", 1),
+        ("ep_hierarchical_group_size", 2.0),
+        ("ep_overlap_chunks", 0),
+        ("ep_overlap_chunks", True),
+    ],
+)
+def test_invalid_precision_and_ep_config(hf_config, field, value):
+    with pytest.raises(ValueError, match=field):
+        replace(_native_bf16_config(hf_config), **{field: value})
+
+
+def test_flashinfer_selection(hf_config):
+    cfg = replace(_native_bf16_config(hf_config), low_precision_mode="nvfp4_all")
+    assert cfg.checkpoint_strategy == "all" and cfg.wkv_checkpoint_interval == 16
+    assert not cfg.prepack_frozen_weights and not cfg.shard_frozen_bf16_master
+    assert not cfg.resolved_use_flashinfer_grouped_experts(torch.device("cpu"))
+    assert replace(cfg, use_flashinfer_grouped_experts=True).resolved_use_flashinfer_grouped_experts()
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)) as capability,
+        patch("megatron.bridge.models.rwkv7s.rwkv7s_config._flashinfer_op") as op,
+    ):
+        assert cfg.resolved_use_flashinfer_grouped_experts()
+        assert not replace(cfg, use_flashinfer_grouped_experts=False).resolved_use_flashinfer_grouped_experts()
+        assert not replace(cfg, low_precision_mode="bf16").resolved_use_flashinfer_grouped_experts()
+        capability.return_value = (10, 0)
+        assert not cfg.resolved_use_flashinfer_grouped_experts()
+        capability.return_value = (12, 1)
+        op.return_value = None
+        assert not cfg.resolved_use_flashinfer_grouped_experts()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Transformer Engine module construction requires CUDA")
+@pytest.mark.parametrize("mode", ["nvfp4_mixed", "nvfp4_all"])
+def test_prepacked_projection_precision(hf_config, mode):
+    pytest.importorskip("transformer_engine.pytorch")
+    cfg = replace(
+        _native_bf16_config(hf_config),
+        low_precision_mode=mode,
+        use_flashinfer_grouped_experts=True,
+        prepack_frozen_weights=True,
+    )
+    cfg.num_layers = 3
+    for i, layer in enumerate(RWKV7SModel(cfg, None).hf.model.layers):
+        shared = layer.mlp.shared_experts
+        dense = [getattr(layer.linear_attn, name) for name in ("r_proj", "k_proj", "v_proj", "o_proj")]
+        for projection in (*dense, shared.up_proj, shared.down_proj):
+            if mode == "nvfp4_mixed":
+                assert isinstance(projection, modeling._TERwkv7sLinear) and projection.precision == "fp8"
+            else:
+                assert isinstance(projection, _FlashInferNVFP4Linear)
+        experts = layer.mlp.experts
+        assert isinstance(experts, _FlashInferNVFP4Experts)
+        assert experts.down_precision == ("fp8" if mode == "nvfp4_mixed" else mode)
+        assert experts.up_precision == (mode if i == 1 else experts.down_precision)
+
+
+@pytest.mark.parametrize("strategy", ["all", "selective", "none"])
+def test_checkpoint_strategy(hf_config, strategy):
+    cfg = replace(
+        _native_bf16_config(hf_config),
+        checkpoint_layers=True,
+        checkpoint_strategy=strategy,
+        wkv_checkpoint_interval=32,
+    )
+    model = RWKV7SModel(cfg, None)
+    assert model.hf.is_gradient_checkpointing == (strategy == "all")
+    for layer in model.hf.model.layers:
+        assert (getattr(layer.mlp.forward, "func", None) is checkpoint) == (strategy == "selective")
+        assert getattr(layer.linear_attn.forward, "func", None) is not checkpoint
+    with (
+        patch("transformers.integrations.flash_rwkv2.load_flash_rwkv2") as load,
+        patch.object(model.hf, "forward", return_value=SimpleNamespace(logits=torch.zeros(1))),
+    ):
+        model(torch.ones(1, 3, dtype=torch.long))
+        if strategy != "all":
+            load.return_value.tmix_wkv7_checkpoint_interval.assert_called_once_with(32)
+            load.return_value.tmix_wkv7_suppress_boundary_save.assert_not_called()
+
+
+def test_wkv_checkpoint_contexts():
+    with patch("transformers.integrations.flash_rwkv2.load_flash_rwkv2") as load:
+        flash = load.return_value
+        forward, replay = _checkpoint_contexts(64)
+        with forward:
+            assert not modeling._RECOMPUTING.get()
+        with replay:
+            assert modeling._RECOMPUTING.get()
+        assert not modeling._RECOMPUTING.get()
+        assert flash.tmix_wkv7_suppress_boundary_save.call_args_list == [call(True), call(False)]
+        assert flash.tmix_wkv7_checkpoint_interval.call_args_list == [call(64), call(64)]
+        load.return_value = SimpleNamespace()
+        with _checkpoint_contexts(128)[1]:
+            assert modeling._RECOMPUTING.get()
+
+
+def test_nvfp4_cache_lifecycle(hf_config):
+    cfg = replace(
+        _native_bf16_config(hf_config),
+        low_precision_mode="nvfp4_all",
+        use_flashinfer_grouped_experts=True,
+        prepack_frozen_weights=True,
+    )
+    model = RWKV7SModel(cfg, None)
+    block = model.hf.model.layers[0]
+    dense, experts = block.linear_attn.r_proj, block.mlp.experts
+    assert isinstance(dense, _FlashInferNVFP4Linear)
+    assert isinstance(experts, _FlashInferNVFP4Experts)
+    with (
+        patch.object(dense, "refresh_nvfp4_cache", wraps=dense.refresh_nvfp4_cache) as refresh_dense,
+        patch.object(experts, "refresh_nvfp4_cache", wraps=experts.refresh_nvfp4_cache) as refresh_experts,
+    ):
+        RWKV7SLoRA(dim=4, expert_dim=4)(model)
+        refresh_dense.assert_called_once()
+        refresh_experts.assert_called_once()
+        assert not dense.weight.requires_grad and not experts.up_proj.requires_grad
+        model.load_state_dict(model.state_dict())
+        assert refresh_dense.call_count == refresh_experts.call_count == 2
+        _fill_lora_b(model)
+        expected = (experts.up_proj.float() + experts.up_lora.delta_weight()).bfloat16()
+        _, stats = merge_and_reset_lora_adapters(model, stochastic_rounding=False)
+        assert refresh_dense.call_count == 3
+        assert refresh_experts.call_args_list[-2:] == [call("up"), call("down")]
+        assert stats["dense_delta_rel_l2"] > 0 and stats["expert_delta_max_abs"] > 0
+        torch.testing.assert_close(experts.up_proj, expected, rtol=0, atol=0)
+        assert not experts.up_lora.lora_B.count_nonzero()
+        x = torch.randn(3, dense.in_features, dtype=torch.bfloat16)
+        torch.testing.assert_close(dense(x), F.linear(x, dense.weight))
+
+
 def test_low_precision_config_validation(hf_config):
     cfg = RWKV7SBridge().hf_config_to_model_config(hf_config)
     assert cfg.low_precision_mode == "nvfp4_mixed"
@@ -1087,12 +1468,6 @@ def test_low_precision_config_validation(hf_config):
     assert bf16_cfg.low_precision_mode == "bf16" and bf16_cfg.use_te_projections
     assert not replace(bf16_cfg, use_te_projections=False).use_te_projections
     assert replace(cfg, use_te_projections=False).use_te_projections
-    with pytest.raises(ValueError, match="low_precision_mode"):
-        replace(cfg, low_precision_mode="fp4")
-    with pytest.raises(ValueError, match="low_precision_edge_layers"):
-        replace(cfg, low_precision_edge_layers=-1)
-    with pytest.raises(ValueError, match="ep_all_to_all_fp8"):
-        replace(cfg, ep_all_to_all_fp8=1)
     cfg.low_precision_mode = "invalid"
     with pytest.raises(ValueError, match="low_precision_mode"):
         RWKV7SModel(cfg, pg_collection=None)
@@ -1117,21 +1492,6 @@ def test_fp8_wire_config_resolution(hf_config, mode, use_te, override, expected)
     restored = RWKV7SModelConfig.from_dict(cfg.as_dict())
     assert restored.ep_all_to_all_fp8 is override
     assert restored.resolved_ep_all_to_all_fp8() is expected
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("ep_all_to_all_fp8_combine", 1),
-        ("ep_hierarchical_group_size", 1),
-        ("ep_hierarchical_group_size", 2.0),
-        ("ep_overlap_chunks", 0),
-        ("ep_overlap_chunks", True),
-    ],
-)
-def test_ep_optimization_config_validation(hf_config, field, value):
-    with pytest.raises(ValueError, match=field):
-        replace(_native_bf16_config(hf_config), **{field: value})
 
 
 def test_ep_optimization_config_resolution(hf_config):
