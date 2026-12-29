@@ -10,17 +10,17 @@ operators (including `pretrain_tmix_wkv_prepare_from_kv_bf16`,
 
 Use this project's uv-managed environment and pinned Megatron-LM submodule.
 RWKV-7S training uses
-[FlashRWKV2 0.2.0a12](https://github.com/rwkv-rs/FlashRWKV2/commit/a55ae9b14ecf2542efb0319ee9661afb709584c2)
+[FlashRWKV2 0.2.0a12](https://github.com/rwkv-rs/FlashRWKV2/commit/52ec0dd5ab3a279a2dae0de1ea35efa374001395)
 and
-[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/4e5c05744232718385116b9c3a514cd3ccca2c47).
-Use a CUDA PyTorch build in the range `>=2.11,<2.15` with the corresponding
-[tokenizers-rwkv](https://github.com/rwkv-rs/tokenizers-rwkv) implementation
-installed:
+[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/1e417085b34bf4134523170e0865b51938f25c7c).
+Use a CUDA PyTorch build in the range `>=2.11,<2.15`. Install FlashRWKV2
+explicitly because the Transformers `rwkv` extra pins a different revision.
+Transformers installs the matching [tokenizers-rwkv](https://github.com/rwkv-rs/tokenizers-rwkv).
 
 ```bash
 timeout 300s uv --no-config pip install --python .venv/bin/python \
-  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@a55ae9b14ecf2542efb0319ee9661afb709584c2' \
-  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@4e5c05744232718385116b9c3a514cd3ccca2c47'
+  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@52ec0dd5ab3a279a2dae0de1ea35efa374001395' \
+  'transformers @ git+https://github.com/rwkv-rs/transformers-rwkv.git@1e417085b34bf4134523170e0865b51938f25c7c'
 ```
 
 Run the examples with `uv run --no-sync` to retain the installed RWKV runtime.
@@ -59,9 +59,13 @@ Bridge merges LoRA and NoRA deltas in FP32 and rounds once to BF16 for
 both training and HF export. Only W8A16 and W4A16 experts then undergo
 quantization. A full, unadapted BF16 expert bank uses its master weights
 directly. Microbatches and checkpoint replay reuse the merged projections
-and packed expert codes. When LoRA targets `lm_head`, all readout and
-state-passing chunks in a forward pass share FP32 factors. Their gradients
-accumulate in FP32 before a single conversion to the parameter dtype.
+and packed expert codes.
+
+When LoRA or NoRA targets `lm_head`, the GPU token loss uses FlashRWKV2's
+`pretrain_head_logprob_stats` and computes log probabilities as
+`(selected - maximum) - logsum`, matching irwkv. All readout and state-passing
+chunks in a forward pass share FP32 factors. Their gradients accumulate in
+FP32 before a single conversion to the parameter dtype.
 The input gradient reuses one FP32 copy of the merged head during backward.
 
 Estimated execution cache size per rank for the 32-layer 34.6B model

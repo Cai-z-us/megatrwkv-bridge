@@ -180,6 +180,26 @@ _FP8_SCALE_MIN = 1e-30
 
 if triton is not None:
 
+    @triton.jit  # type: ignore[untyped-decorator]  # Triton has no type stubs.
+    def _head_ce_backward(
+        logits: tl.tensor,
+        targets: tl.tensor,
+        maximum: tl.tensor,
+        logsum: tl.tensor,
+        grad: tl.tensor,
+        WIDTH: tl.constexpr,
+        GRAD_R: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ) -> None:
+        row = tl.program_id(1).to(tl.int64)
+        col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        target = tl.load(targets + row)
+        ptr = logits + row * WIDTH + col
+        x = tl.load(ptr, col < WIDTH, 0.0)
+        prob = tl.extra.cuda.libdevice.exp((x - tl.load(maximum + row)) - tl.load(logsum + row))
+        dx = tl.load(grad + row * GRAD_R) * (prob - (col == target).to(tl.float32))
+        tl.store(ptr, tl.where(target == -100, 0.0, dx), col < WIDTH)
+
     @triton.jit
     def _scatter_grouped_scales(
         sf: tl.tensor, sf_rows: tl.tensor, out: tl.tensor, rows: tl.tensor, WIDTH: tl.constexpr, BLOCK: tl.constexpr
@@ -290,6 +310,30 @@ if triton is not None:
                 dot += grad * out
         if NEED_WEIGHT:
             tl.store(grad_weights + route, tl.sum(dot, axis=0))
+
+
+class _MergedHeadCrossEntropy(torch.autograd.Function):
+    """Use FlashRWKV2's inference reduction without changing the merged projection's backward."""
+
+    @staticmethod
+    def forward(
+        ctx: Any, logits: torch.Tensor, targets: torch.Tensor, maximum: torch.Tensor, logsum: torch.Tensor
+    ) -> torch.Tensor:
+        ctx.save_for_backward(logits, targets, maximum, logsum)
+        ignored = targets == -100
+        selected = logits.gather(1, targets.masked_fill(ignored, 0)[:, None]).squeeze(1)
+        return selected.sub_(maximum).sub_(logsum).neg_().masked_fill_(ignored, 0.0)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
+        # _head_readout checkpoints this chunk. Its freshly replayed logits are
+        # private to the loss, so reuse their storage for the FP32 gradient.
+        logits, targets, maximum, logsum = ctx.saved_tensors
+        rows, width = logits.shape
+        _head_ce_backward[(triton.cdiv(width, 1024), rows)](
+            logits, targets, maximum, logsum, grad, width, grad.stride(0), 1024
+        )
+        return logits, None, None, None
 
 
 @cache
@@ -2304,11 +2348,20 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         project: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if self._uses_merged_head():
+            from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+
             # Keep the low-rank backward and bound the FP32 vocabulary workspace.
-            targets = labels.reshape(-1)
+            targets = labels.reshape(-1).contiguous()
+            stats: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
             def token_loss(logits: torch.Tensor, start: int, end: int) -> torch.Tensor:
-                return F.cross_entropy(logits, targets[start:end], reduction="none")
+                if not logits.is_cuda:
+                    return F.cross_entropy(logits, targets[start:end], reduction="none")
+                # Reuse two FP32 scalars per row when the checkpoint replays the projection.
+                if start not in stats:
+                    stats[start] = load_flash_rwkv2().pretrain_head_logprob_stats(logits)
+                loss: torch.Tensor = _MergedHeadCrossEntropy.apply(logits, targets[start:end], *stats[start])
+                return loss
 
             losses = self._head_readout(hidden, token_loss, project=project)
         else:

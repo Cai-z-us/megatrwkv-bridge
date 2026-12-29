@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -240,6 +241,50 @@ def test_rwkv7s_head_chunk_lora_gradients() -> None:
         torch.testing.assert_close(actual, expected)
         actual.mean().backward()
     _assert_gradients_match(reference, model.hf)
+
+
+@pytest.mark.parametrize("use_nora", [False, True])
+def test_rwkv7s_merged_head_logprobs_and_gradients(use_nora: bool) -> None:
+    from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+
+    torch.manual_seed(2026)
+    config = _tiny_rwkv7s_config()
+    config.vocab_size = 65536
+    cfg = replace(_native_bf16_config(config), expert_weight_only=True, head_chunk_size=24)
+    if use_nora:
+        cfg.infctx_chunk_size = 16
+        cfg.checkpoint_infctx = True
+    model = RWKV7SModel(cfg, None).cuda().train()
+    RWKV7SLoRA(dim=8, alpha=16, use_nora=use_nora, target_modules=["lm_head"])(model)
+    head = model.hf.lm_head
+    a, b = head.lora_A["default"].weight, head.lora_B["default"].weight
+    with torch.no_grad():
+        b.normal_(std=0.02)
+
+    tokens = torch.arange(64, device="cuda").view(2, 32)
+    labels = torch.randint(config.vocab_size, tokens.shape, device="cuda")
+    labels[:, ::7] = -100
+    hidden = torch.randn(tokens.numel(), config.hidden_size, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+
+    def backbone(input_ids: torch.Tensor, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(last_hidden_state=hidden[input_ids])
+
+    # Match irwkv's compute_token_logprobs on the unchunked merged projection.
+    logits = head(hidden)
+    targets = labels.flatten()
+    maximum, logsum = load_flash_rwkv2().pretrain_head_logprob_stats(logits)
+    selected = logits.gather(1, targets.clamp_min(0)[:, None]).squeeze(1)
+    expected = ((selected - maximum) - logsum).masked_fill(targets == -100, 0)
+
+    with patch.object(model.hf.model, "forward", side_effect=backbone):
+        losses = model(tokens, labels=labels, rosa_ids=tokens)
+        torch.testing.assert_close(-losses.flatten(), expected, rtol=0, atol=0)
+        dy = torch.randn_like(losses)
+        actual_grads = torch.autograd.grad(losses, (hidden, a, b), dy)
+    reference = F.cross_entropy(logits, targets, reduction="none")
+    expected_grads = torch.autograd.grad(reference, (hidden, a, b), dy.flatten())
+    torch.testing.assert_close(actual_grads, expected_grads)
+    assert not actual_grads[0][targets == -100].count_nonzero()
 
 
 @pytest.mark.parametrize(
