@@ -517,7 +517,7 @@ def _weight_only_projection(x: torch.Tensor, weight: torch.Tensor, *, fp8: bool)
     gs = (448 * 6 / amax).reshape(1)
     packed, blocks = flashinfer.fp4_quantize(weight, gs, sf_vec_size=16, is_sf_swizzled_layout=True)
     q = flashinfer.e2m1_and_ufp8sf_scale_to_float(packed.view(torch.uint8), blocks.view(torch.uint8), torch.ones(1))
-    return torch.mm(x, q.to(x).T, out_dtype=torch.float32) * gs.reciprocal()
+    return (torch.mm(x, q.to(x).T, out_dtype=torch.float32) * gs.reciprocal()).bfloat16()
 
 
 @pytest.mark.parametrize(
@@ -544,7 +544,9 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
     )
     model = RWKV7SModel(cfg, None).cuda().train()
     layer = model.hf.model.layers[1]
-    x = torch.randn(9, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    batch = torch.randn(65, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    batch[17:] *= 128
+    x = batch[:17].requires_grad_()
     with torch.no_grad():
         for proj in (layer.linear_attn.r_proj, layer.mlp.shared_experts.up_proj):
             torch.testing.assert_close(proj(x), F.linear(x, proj.weight), rtol=0, atol=0)
@@ -560,9 +562,10 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
 
     for i in [0, 1] if mode == "nvfp4_mixed" else [1]:
         bank = model.hf.model.layers[i].mlp.experts
-        ids = torch.tensor([0, 2], device="cuda").expand(x.size(0), -1)
-        routes = torch.rand(ids.shape, device="cuda", requires_grad=True)
-        actual = checkpoint(bank, x, ids, routes, use_reentrant=False)
+        ids = torch.tensor([0, 2], device="cuda").expand(batch.size(0), -1)
+        weights = torch.rand(ids.shape, device="cuda")
+        routes = weights[: x.size(0)].requires_grad_()
+        actual = checkpoint(bank, x, ids[: x.size(0)], routes, use_reentrant=False)
         with torch.no_grad():
             fp8 = mode == "fp8" or i == 0
             prefix = f"model.layers.{i}.mlp.experts"
@@ -570,13 +573,13 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
             down_grad = torch.zeros_like(bank.down_proj)
             for j, expert in enumerate((0, 2)):
                 up = _weight_only_projection(x, exported[f"{prefix}.up_proj"][expert], fp8=fp8)
-                hidden = up.relu().square().bfloat16()
+                hidden = up.float().relu().square().bfloat16()
                 down = _weight_only_projection(hidden, exported[f"{prefix}.down_proj"][expert], fp8=fp8)
                 expected += down.float() * routes[:, j, None]
                 # For sum(output), each output channel has the same straight-through weight gradient.
                 down_grad[expert] = routes[:, j].bfloat16() @ hidden
             torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
-            bigger = bank(torch.cat([x, x * 128]), ids.repeat(2, 1), routes.repeat(2, 1))
+            bigger = bank(batch, ids, weights)
             torch.testing.assert_close(actual, bigger[: x.size(0)], rtol=0, atol=0)
         x.grad = None
         actual.float().sum().backward()

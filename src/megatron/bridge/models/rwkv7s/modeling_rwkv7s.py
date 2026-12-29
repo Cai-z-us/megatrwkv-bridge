@@ -1321,7 +1321,8 @@ def _weight_only_mm(
 
     decoded, scale = _weight_only_experts(weight, precision)
     out: torch.Tensor = _grouped_bf16(x, decoded.mT if transpose else decoded, indptr, out_dtype=torch.float32)
-    return out.mul_(scale.index_select(0, expert_ids))
+    # cuTile W4A16 and W8A16 scale the FP32 accumulator before rounding each GEMM output to BF16.
+    return out.mul_(scale.index_select(0, expert_ids)).bfloat16()
 
 
 class _GroupedWeightOnlyFn(torch.autograd.Function):
@@ -1355,7 +1356,6 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
         from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad, _merge_expert_weights
 
         x, master, indptr, expert_ids, a, b = ctx.saved_tensors
-        grad = grad.bfloat16()
         dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
         dx = da = db = None
         weight = _gather_master_rows(master, ctx.group)
@@ -1367,7 +1367,7 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
             da, db = torch.autograd.grad(weight, (a, b), dw)
         if ctx.needs_input_grad[0]:
             # Transpose the forward codes, never quantize a transposed master.
-            dx = _weight_only_mm(grad, weight, indptr, expert_ids, ctx.precision, transpose=True).bfloat16()
+            dx = _weight_only_mm(grad, weight, indptr, expert_ids, ctx.precision, transpose=True)
         return dx, dw if ctx.needs_input_grad[1] else None, None, None, None, None, da, db, None, None
 
 
@@ -1500,9 +1500,8 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                 result: torch.Tensor = _GroupedWeightOnlyFn.apply(
                     x, weight, indptr, expert_ids, precision, self.master_group, *factors
                 )
-                # cuTile rounds both FP8 projections before the epilogue. SM12x NVFP4
-                # retains FP32 through ReLU² and through routing respectively.
-                return result.bfloat16().float() if precision == "fp8" else result
+                # ReLU² and route weighting both operate on the rounded values in FP32.
+                return result.float()
             if precision in ("nvfp4_mixed", "nvfp4_all"):
                 if not self._uses_nvfp4(name):
                     raise RuntimeError(
