@@ -578,8 +578,22 @@ def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
             torch.testing.assert_close(weight, unwrapped[name], rtol=0, atol=0)
 
 
+def _expert_lora_snapshot(bank: torch.nn.Module) -> dict[str, tuple[torch.Tensor, torch.Tensor, float]]:
+    return {
+        name: (adapter.effective_a().bfloat16(), adapter.lora_B.to(torch.bfloat16, copy=True), adapter.scaling)
+        for name, adapter in (("up", bank.up_lora), ("down", bank.down_lora))
+        if adapter is not None
+    }
+
+
 def _reference_weight_only(
-    x: torch.Tensor, *, ids: torch.Tensor, routes: torch.Tensor, bank: torch.nn.Module, precision: str
+    x: torch.Tensor,
+    *,
+    ids: torch.Tensor,
+    routes: torch.Tensor,
+    bank: torch.nn.Module,
+    lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]],
+    precision: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Check cuTile base projections or independently evaluate each adapted expert in slot order."""
     from flashinfer import fp4_quantize, grouped_mm_bf16, nvfp4_kv_dequantize
@@ -603,17 +617,16 @@ def _reference_weight_only(
 
     up, down = bank.up_proj, bank.down_proj
     experts, intermediate, hidden = up.shape
-    if bank.up_lora is not None:
+    if lora:
 
         def project(rows: torch.Tensor, name: str) -> torch.Tensor:
-            adapter = getattr(bank, f"{name}_lora")
+            a, b, scaling = lora[name]
             weight, *scales = pack(getattr(bank, f"{name}_proj"))
             if precision == "nvfp4_mixed":
                 blocks = scales.pop(0).view(torch.uint8)
                 weight = nvfp4_kv_dequantize(weight.flatten(0, 1), blocks.flatten(0, 1), scales[0].new_ones(1)).view(
                     experts, weight.size(1), -1
                 )
-            a = adapter.effective_a().bfloat16()
             result = rows.new_empty((*ids.shape, weight.size(1)))
             for e in range(experts):
                 index = ids == e
@@ -626,7 +639,7 @@ def _reference_weight_only(
                 if scales:
                     base.mul_(scales[0][e])
                 h = torch.mm(xi, a[e].T, out_dtype=torch.float32).bfloat16()
-                delta = torch.mm(h, adapter.lora_B[e].T, out_dtype=torch.float32) * adapter.scaling
+                delta = torch.mm(h, b[e].T, out_dtype=torch.float32) * scaling
                 result[index] = (base + delta).bfloat16()
             return result
 
@@ -722,7 +735,7 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
     batch[17:] *= 128
     x = batch[:17].requires_grad_()
     if use_nora is not None:
-        RWKV7SLoRA(dim=8, expert_dim=8, expert_alpha=16, use_nora=use_nora)(model)
+        RWKV7SLoRA(dim=8, expert_dim=8, expert_alpha=10 if use_nora else 12, use_nora=use_nora)(model)
         with torch.no_grad():
             for block in model.hf.model.layers:
                 for adapter in (block.mlp.experts.up_lora, block.mlp.experts.down_lora):
@@ -737,11 +750,13 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
         routes = weights[: x.size(0)].requires_grad_()
         actual = checkpoint(bank, x, ids[: x.size(0)], routes, use_reentrant=False)
         with torch.no_grad():
+            lora = _expert_lora_snapshot(bank)
             expected, hidden = _reference_weight_only(
                 batch,
                 ids=ids,
                 routes=weights,
                 bank=bank,
+                lora=lora,
                 precision="fp8" if i == 0 else mode,
             )
             torch.testing.assert_close(bank(batch, ids, weights), expected, rtol=0, atol=0)
@@ -750,14 +765,16 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
             for j, expert in enumerate(selected):
                 rows = hidden[: x.size(0), j]
                 dy = routes[:, j].bfloat16()
-                if use_nora is not None:
-                    rows = F.linear(rows, bank.down_lora.effective_a()[expert].bfloat16())
-                    dy = dy * bank.down_lora.scaling
-                down_grad[expert] = dy @ rows
+                if lora:
+                    a, _, scaling = lora["down"]
+                    rows = F.linear(rows, a[expert])
+                    down_grad[expert] = (dy.float() @ rows.float()) * scaling
+                else:
+                    down_grad[expert] = dy @ rows
         x.grad = None
         actual.float().sum().backward()
         target = bank.down_proj if use_nora is None else bank.down_lora.lora_B
-        torch.testing.assert_close(target.grad, down_grad)
+        torch.testing.assert_close(target.grad, down_grad, rtol=0, atol=0)
         for p in (x, routes, *bank.parameters()):
             if p.requires_grad:
                 assert p.grad.isfinite().all() and p.grad.count_nonzero()
@@ -825,15 +842,20 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
             rows,
             ids=ids,
             routes=weights,
-            bank=model.hf.model.layers[layer_idx].mlp.experts,
+            bank=reference.model.layers[layer_idx].mlp.experts,
+            lora=adapters[layer_idx],
             precision="fp8" if mode == "nvfp4_mixed" and layer_idx != 1 else mode,
         )[0]
 
     with torch.no_grad(), temporary_distributed_context():
         exported = dict(bridge.export_hf_weights([model], show_progress=False))
+        # Keep dense projections merged and load the expert bases from the unmerged export.
+        for key, weight in bridge.export_hf_weights([model], merge_adapter_weights=False, show_progress=False):
+            if ".mlp.experts." in key:
+                exported[key] = weight
+        adapters = [_expert_lora_snapshot(layer.mlp.experts) for layer in model.hf.model.layers]
         reference = _reference_from_state(config, exported)
         reference.train(False)
-        # HF export merges experts, so supply the original base and factors for online inference.
         for i, layer in enumerate(reference.model.layers):
             bank = layer.mlp.experts
             monkeypatch.setattr(bank, "forward", partial(infer_experts, layer_idx=i))

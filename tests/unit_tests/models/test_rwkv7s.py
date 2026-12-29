@@ -51,6 +51,7 @@ from megatron.bridge.models.rwkv7s.modeling_rwkv7s import (
 from megatron.bridge.peft.rwkv7 import (
     HAVE_TE_GROUPED_LINEAR,
     RWKV7SLoRA,
+    _grouped_bf16,
     _grouped_lora_wgrad,
     _RWKV7SGroupedLoRA,
     _SM120GroupedLoRAFunction,
@@ -2039,10 +2040,12 @@ def test_bf16_expert_gradients_and_export(hf_config: Rwkv7sConfig) -> None:
             assert not bank._weight_only_cache
 
 
-@pytest.mark.parametrize("use_nora", [False, True])
-@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+@pytest.mark.parametrize(
+    ("precision", "use_nora", "alpha"),
+    [("bf16", False, 12), ("bf16", True, 10), ("fp8", False, 8), ("fp8", True, 16)],
+)
 def test_weight_only_expert_update(
-    hf_config: Rwkv7sConfig, monkeypatch: pytest.MonkeyPatch, use_nora: bool, precision: str
+    hf_config: Rwkv7sConfig, monkeypatch: pytest.MonkeyPatch, use_nora: bool, precision: str, alpha: int
 ) -> None:
     from megatron.bridge.training.model_load_save import temporary_distributed_context
 
@@ -2050,7 +2053,7 @@ def test_weight_only_expert_update(
     model = RWKV7SModel(
         replace(_native_bf16_config(hf_config), low_precision_mode=precision, expert_weight_only=True), None
     )
-    RWKV7SLoRA(dim=4, expert_dim=4, expert_alpha=8, use_nora=use_nora)(model)
+    RWKV7SLoRA(dim=4, expert_dim=8, expert_alpha=alpha, use_nora=use_nora)(model)
     bank = model.hf.model.layers[0].mlp.experts
     _fill_lora_b(bank)
     optimizer = torch.optim.AdamW(bank.parameters(), lr=0.01)
@@ -2119,6 +2122,33 @@ def test_weight_only_expert_update(
             for name in ("up_proj", "down_proj"):
                 merged = exported[f"model.layers.0.mlp.experts.{name}"]
                 torch.testing.assert_close(getattr(bank, name), merged, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("train", ["x", "xa", "ab", "b"])
+def test_weight_only_grouped_lora_frozen_inputs(train: str) -> None:
+    torch.manual_seed(73)
+    adapter = _RWKV7SGroupedLoRA(1, in_features=16, out_features=32, dim=8, alpha=12, use_nora=False)
+    _fill_lora_b(adapter)
+    x = torch.randn(5, 16, dtype=torch.bfloat16, requires_grad="x" in train)
+    a = adapter.lora_A.requires_grad_("a" in train)
+    b = adapter.lora_B.requires_grad_("b" in train)
+    h = F.linear(x.float(), a[0].float()).bfloat16()
+    expected = F.linear(h.float(), b[0].float()) * adapter.scaling
+    dy = torch.randn_like(expected, dtype=torch.bfloat16)
+    params = tuple(p for p in (x, a, b) if p.requires_grad)
+    grads = torch.autograd.grad(expected, params, dy)
+    actual = adapter._forward_grouped(x, torch.tensor([0, len(x)], dtype=torch.int32), out_dtype=torch.float32)
+    saved = [t.shape for t in actual.grad_fn.saved_tensors if t is not None]
+    assert (x.shape in saved) == a.requires_grad
+    assert (h.shape in saved) == b.requires_grad
+    with (
+        patch("megatron.bridge.peft.rwkv7._grouped_bf16", wraps=_grouped_bf16) as mm,
+        patch("megatron.bridge.peft.rwkv7._grouped_lora_wgrad", wraps=_grouped_lora_wgrad) as wgrad,
+    ):
+        actual.backward(dy)
+    assert mm.call_count == int("x" in train or "a" in train) + int("x" in train)
+    assert wgrad.call_count == int("a" in train) + int("b" in train)
+    torch.testing.assert_close(tuple(p.grad for p in params), grads, rtol=0, atol=0)
 
 
 def test_nvfp4_cache_lifecycle(hf_config):
