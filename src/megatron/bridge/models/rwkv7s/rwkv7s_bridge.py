@@ -26,7 +26,7 @@ from megatron.bridge.models.rwkv7.rwkv7_bridge import RWKV7Bridge
 from megatron.bridge.models.rwkv7s.modeling_rwkv7s import RWKV7SModel, _gather_master_rows, _local_master_rows
 from megatron.bridge.models.rwkv7s.rwkv7s_config import RWKV7SModelConfig
 from megatron.bridge.models.transformer_config import TransformerConfig
-from megatron.bridge.peft.rwkv7 import _lora_delta_weight, _RWKV7SGroupedLoRA
+from megatron.bridge.peft.rwkv7 import _lora_delta_weight, _merge_expert_weights, _RWKV7SGroupedLoRA
 from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 
 
@@ -100,18 +100,14 @@ class _ReplicatedExpertMapping(_RWKV7SMapping):
 
                 a, b = uneven_dtensor_to_full_tensor(a), uneven_dtensor_to_full_tensor(b)
 
-            def merge(weight: torch.Tensor, index: int) -> torch.Tensor:
-                delta = _lora_delta_weight(a[index], b[index], use_nora=adapter.use_nora, scaling=adapter.scaling)
-                return (weight.float() + delta).to(weight.dtype)
-
             if self.is_grouped_export:
                 index = extract_expert_number_from_param(self.megatron_param)
-                megatron_weights = merge(megatron_weights, index)
+                delta = _lora_delta_weight(a[index], b[index], use_nora=adapter.use_nora, scaling=adapter.scaling)
+                megatron_weights = (megatron_weights.float() + delta).to(megatron_weights.dtype)
             else:
-                merged = torch.empty_like(megatron_weights)
-                for index in range(adapter.local_num_experts):
-                    merged[index] = merge(megatron_weights[index], index)
-                megatron_weights = merged
+                megatron_weights = _merge_expert_weights(
+                    megatron_weights, a, b, use_nora=adapter.use_nora, scaling=adapter.scaling
+                )
         if self.is_grouped_export or self.ep_size == 1:
             return super().gather_from_ep_ranks(megatron_weights, megatron_module, hf_param_name)
         shards = [torch.empty_like(megatron_weights) for _ in range(self.ep_size)]

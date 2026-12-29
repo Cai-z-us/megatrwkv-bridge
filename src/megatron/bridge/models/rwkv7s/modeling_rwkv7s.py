@@ -1245,6 +1245,27 @@ class _PrepackedNVFP4GroupedFn(torch.autograd.Function):
         return dx, dw, None, None, None, None, None
 
 
+def _weight_only_experts(weight: torch.Tensor, precision: RWKV7SLowPrecisionMode) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode irwkv expert codes for BF16 GEMM, leaving global scales for the FP32 accumulator."""
+    if precision == "fp8":
+        q, scale = _quantize_expert_fp8(weight)
+        return q.bfloat16(), scale[:, None]
+
+    # Match irwkv's order of operations. Taking the reciprocal of amax / 2688
+    # instead can change a block's E4M3 code at a rounding boundary.
+    e, n, k = weight.shape
+    gs = (448.0 * 6.0) / _matrix_amax(weight)
+    lengths = torch.full((e,), n, dtype=torch.int32, device=weight.device)
+    packed, sf = _flashinfer_op("scaled_fp4_grouped_quantize")(weight.contiguous(), lengths, gs)
+    # Undo FlashInfer's masked GEMM layout and 128x4 scale swizzle. E2M1
+    # times E4M3 fits exactly in BF16. Only the per-expert scale must wait.
+    packed = packed.permute(2, 0, 1).view(e * n, k // 2)
+    sf = sf.permute(5, 2, 1, 0, 4, 3).view(torch.uint8).reshape(e, sf.size(2) * 128, sf.size(4) * 4)
+    blocks = sf[:, :n, : k // 16].contiguous().view(e * n, k // 16)
+    decoded = _flashinfer_op("nvfp4_kv_dequantize")(packed, blocks, gs.new_ones(1))
+    return decoded.view_as(weight), gs.reciprocal()[:, None]
+
+
 def _quantize_expert_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     scale = _matrix_amax(x) / 448
     divisor = scale.view(-1, 1, 1) if x.ndim == 3 else scale
@@ -1287,6 +1308,69 @@ class _GroupedFP8Fn(torch.autograd.Function):
         return _grouped_fp8_mm(grad, weight.mT, scale, indptr, expert_ids), dw, None, None, None
 
 
+def _weight_only_mm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    indptr: torch.Tensor,
+    expert_ids: torch.Tensor,
+    precision: RWKV7SLowPrecisionMode,
+    *,
+    transpose: bool = False,
+) -> torch.Tensor:
+    from megatron.bridge.peft.rwkv7 import _grouped_bf16
+
+    decoded, scale = _weight_only_experts(weight, precision)
+    out: torch.Tensor = _grouped_bf16(x, decoded.mT if transpose else decoded, indptr, out_dtype=torch.float32)
+    return out.mul_(scale.index_select(0, expert_ids))
+
+
+class _GroupedWeightOnlyFn(torch.autograd.Function):
+    """Keep only master and adapter references for replay. Quantization has an identity weight gradient."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        master: torch.Tensor,
+        indptr: torch.Tensor,
+        expert_ids: torch.Tensor,
+        precision: RWKV7SLowPrecisionMode,
+        group: dist.ProcessGroup | None,
+        a: torch.Tensor | None,
+        b: torch.Tensor | None,
+        use_nora: bool,
+        scaling: float,
+    ) -> torch.Tensor:
+        from megatron.bridge.peft.rwkv7 import _merge_expert_weights
+
+        ctx.save_for_backward(x if master.requires_grad or a is not None else None, master, indptr, expert_ids, a, b)
+        ctx.precision, ctx.group, ctx.use_nora, ctx.scaling = precision, group, use_nora, scaling
+        weight = _gather_master_rows(master, group)
+        if a is not None and b is not None:
+            weight = _merge_expert_weights(weight, a, b, use_nora=use_nora, scaling=scaling)
+        return _weight_only_mm(x, weight, indptr, expert_ids, precision)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad, _merge_expert_weights
+
+        x, master, indptr, expert_ids, a, b = ctx.saved_tensors
+        grad = grad.bfloat16()
+        dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
+        dx = da = db = None
+        weight = _gather_master_rows(master, ctx.group)
+        if a is not None:
+            with torch.enable_grad():
+                a = a.detach().requires_grad_()
+                b = b.detach().requires_grad_()
+                weight = _merge_expert_weights(weight, a, b, use_nora=ctx.use_nora, scaling=ctx.scaling)
+            da, db = torch.autograd.grad(weight, (a, b), dw)
+        if ctx.needs_input_grad[0]:
+            # Transpose the forward codes, never quantize a transposed master.
+            dx = _weight_only_mm(grad, weight, indptr, expert_ids, ctx.precision, transpose=True).bfloat16()
+        return dx, dw if ctx.needs_input_grad[1] else None, None, None, None, None, da, db, None, None
+
+
 class _GroupedBF16Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor, indptr: torch.Tensor) -> torch.Tensor:
@@ -1318,6 +1402,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
         *,
         up_precision: RWKV7SLowPrecisionMode = "nvfp4_all",
         down_precision: RWKV7SLowPrecisionMode = "nvfp4_all",
+        expert_weight_only: bool = False,
         prepack_frozen_weights: bool = True,
         shard_frozen_bf16_master: bool = False,
         dp_group: dist.ProcessGroup | None = None,
@@ -1328,6 +1413,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
         super().__init__(experts, ep_group, ep_all_to_all_fp8=ep_all_to_all_fp8, **kwargs)
         self.up_precision = up_precision
         self.down_precision = down_precision
+        self.expert_weight_only = expert_weight_only
         _init_frozen_master(
             self,
             ("up_proj", "down_proj"),
@@ -1351,7 +1437,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
     @torch.no_grad()
     def refresh_nvfp4_cache(self, projection: str | None = None) -> None:
         """Gather frozen execution weights after loading or merging the local master shard."""
-        if not self.prepack_frozen_weights:
+        if self.expert_weight_only or not self.prepack_frozen_weights:
             return
         for name in ("up", "down") if projection is None else (projection,):
             weight = getattr(self, f"{name}_proj")
@@ -1389,6 +1475,14 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
         elif not supported:
             raise RuntimeError("RWKV7S FlashInfer low-precision experts require SM120+, BF16 inputs and Triton.")
 
+        if self.expert_weight_only:
+            required = ["grouped_mm_bf16"]
+            if self.up_precision == "nvfp4_mixed":
+                required.extend(("scaled_fp4_grouped_quantize", "nvfp4_kv_dequantize"))
+            for op in required:
+                if _flashinfer_op(op) is None:
+                    raise RuntimeError(f"RWKV7S expert_weight_only requires FlashInfer {op}.")
+
         indptr = _expert_offsets(expert_ids, self.local_num_experts)
         layout = None
 
@@ -1396,6 +1490,19 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             nonlocal layout
             weight = getattr(self, f"{name}_proj")
             precision = getattr(self, f"{name}_precision")
+            lora = self.up_lora if name == "up" else self.down_lora
+            if self.expert_weight_only:
+                factors = (
+                    (lora.lora_A, lora.lora_B, lora.use_nora, lora.scaling)
+                    if lora is not None and lora._adapter_enabled
+                    else (None, None, False, 1.0)
+                )
+                result: torch.Tensor = _GroupedWeightOnlyFn.apply(
+                    x, weight, indptr, expert_ids, precision, self.master_group, *factors
+                )
+                # cuTile rounds both FP8 projections before the epilogue. SM12x NVFP4
+                # retains FP32 through ReLU² and through routing respectively.
+                return result.bfloat16().float() if precision == "fp8" else result
             if precision in ("nvfp4_mixed", "nvfp4_all"):
                 if not self._uses_nvfp4(name):
                     raise RuntimeError(
@@ -1426,11 +1533,10 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                         self.refresh_nvfp4_cache(name)
                     weight = getattr(self, f"{name}_bf16")
                 out = _GroupedBF16Fn.apply(x, weight, indptr)
-            lora = self.up_lora if name == "up" else self.down_lora
             return out if lora is None else out + lora(x, m_indptr=indptr)
 
         activated = project("up", routed).relu().square()
-        return project("down", activated)
+        return project("down", activated.to(routed.dtype))
 
 
 class _TERwkv7sExperts(_Rwkv7sEPExperts):
@@ -1533,7 +1639,8 @@ def _replace_with_te_projections(
 ) -> None:
     """Select local projection backends while retaining a common EP transport."""
     precision = model_config.low_precision_mode
-    dense_precision: RWKV7SLowPrecisionMode = "fp8" if precision == "nvfp4_mixed" else precision
+    edge_precision: RWKV7SLowPrecisionMode = "fp8" if precision == "nvfp4_mixed" else precision
+    dense_precision: RWKV7SLowPrecisionMode = "bf16" if model_config.expert_weight_only else edge_precision
     copy_weights = model_config.perform_initialization
     use_flashinfer = model_config.resolved_use_flashinfer_grouped_experts()
     use_te = model_config.use_te_projections and _TELinearBase is not torch.nn.Module
@@ -1576,6 +1683,11 @@ def _replace_with_te_projections(
                 te_linear.weight.copy_(linear.weight)
         setattr(parent, attr, te_linear)
 
+    expert_options = (
+        dict(master_options, expert_weight_only=model_config.expert_weight_only)
+        if use_flashinfer
+        else {"copy_weights": copy_weights}
+    )
     layers = hf_model.model.layers
     edge = model_config.low_precision_edge_layers
     for i, layer in enumerate(layers):
@@ -1587,13 +1699,13 @@ def _replace_with_te_projections(
             layer.mlp.experts = _NativeRwkv7sExperts(layer.mlp.experts, **transport)
             continue
         backend = _FlashInferNVFP4Experts if use_flashinfer else _TERwkv7sExperts
-        expert_precision = precision if edge <= i < len(layers) - edge else dense_precision
+        expert_precision = precision if edge <= i < len(layers) - edge else edge_precision
         layer.mlp.experts = backend(
             layer.mlp.experts,
             up_precision=expert_precision,
             down_precision=expert_precision,
             **transport,
-            **(master_options if use_flashinfer else {"copy_weights": copy_weights}),
+            **expert_options,
         )
 
 
