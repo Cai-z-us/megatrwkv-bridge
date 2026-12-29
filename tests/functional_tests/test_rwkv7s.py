@@ -504,6 +504,96 @@ def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
             torch.testing.assert_close(weight, unwrapped[name], rtol=0, atol=0)
 
 
+def _weight_only_projection(x: torch.Tensor, weight: torch.Tensor, *, fp8: bool) -> torch.Tensor:
+    """Reproduce irwkv's per-expert packing and FlashInfer's output rounding."""
+    amax = weight.float().abs().amax().clamp_min(1e-12)
+    if fp8:
+        scale = amax / 448
+        q = (weight.float() / scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+        return (torch.mm(x, q.bfloat16().T, out_dtype=torch.float32) * scale).bfloat16()
+
+    import flashinfer
+
+    gs = (448 * 6 / amax).reshape(1)
+    packed, blocks = flashinfer.fp4_quantize(weight, gs, sf_vec_size=16, is_sf_swizzled_layout=True)
+    q = flashinfer.e2m1_and_ufp8sf_scale_to_float(packed.view(torch.uint8), blocks.view(torch.uint8), torch.ones(1))
+    return torch.mm(x, q.to(x).T, out_dtype=torch.float32) * gs.reciprocal()
+
+
+@pytest.mark.parametrize(
+    ("mode", "use_nora"), [("fp8", None), ("fp8", False), ("nvfp4_mixed", None), ("nvfp4_mixed", True)]
+)
+def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
+    from megatron.bridge.training.model_load_save import temporary_distributed_context
+
+    if torch.cuda.get_device_capability() < (12, 0):
+        pytest.skip("Requires SM120+")
+    pytest.importorskip("flashinfer")
+    torch.manual_seed(2026)
+    config = _tiny_rwkv7s_config(two_round=True)
+    config.moe_intermediate_size = 128
+    bridge = AutoBridge.from_hf_config(config)
+    cfg = replace(
+        bridge.get_model_config(),
+        low_precision_mode=mode,
+        expert_weight_only=True,
+        use_flashinfer_grouped_experts=True,
+        use_te_projections=True,
+        ep_all_to_all_fp8=False,
+        ep_all_to_all_fp8_combine=False,
+    )
+    model = RWKV7SModel(cfg, None).cuda().train()
+    layer = model.hf.model.layers[1]
+    x = torch.randn(9, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.no_grad():
+        for proj in (layer.linear_attn.r_proj, layer.mlp.shared_experts.up_proj):
+            torch.testing.assert_close(proj(x), F.linear(x, proj.weight), rtol=0, atol=0)
+    if use_nora is not None:
+        RWKV7SLoRA(dim=8, expert_dim=8, expert_alpha=16, use_nora=use_nora)(model)
+        with torch.no_grad():
+            for block in model.hf.model.layers:
+                for adapter in (block.mlp.experts.up_lora, block.mlp.experts.down_lora):
+                    adapter.lora_B.normal_(std=0.02)
+
+    with temporary_distributed_context(), torch.no_grad():
+        exported = dict(bridge.export_hf_weights([model], show_progress=False))
+
+    for i in [0, 1] if mode == "nvfp4_mixed" else [1]:
+        bank = model.hf.model.layers[i].mlp.experts
+        ids = torch.tensor([0, 2], device="cuda").expand(x.size(0), -1)
+        routes = torch.rand(ids.shape, device="cuda", requires_grad=True)
+        actual = checkpoint(bank, x, ids, routes, use_reentrant=False)
+        with torch.no_grad():
+            fp8 = mode == "fp8" or i == 0
+            prefix = f"model.layers.{i}.mlp.experts"
+            expected = torch.zeros_like(x, dtype=torch.float32)
+            down_grad = torch.zeros_like(bank.down_proj)
+            for j, expert in enumerate((0, 2)):
+                up = _weight_only_projection(x, exported[f"{prefix}.up_proj"][expert], fp8=fp8)
+                hidden = up.relu().square().bfloat16()
+                down = _weight_only_projection(hidden, exported[f"{prefix}.down_proj"][expert], fp8=fp8)
+                expected += down.float() * routes[:, j, None]
+                # For sum(output), each output channel has the same straight-through weight gradient.
+                down_grad[expert] = routes[:, j].bfloat16() @ hidden
+            torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
+            bigger = bank(torch.cat([x, x * 128]), ids.repeat(2, 1), routes.repeat(2, 1))
+            torch.testing.assert_close(actual, bigger[: x.size(0)], rtol=0, atol=0)
+        x.grad = None
+        actual.float().sum().backward()
+        if use_nora is None:
+            torch.testing.assert_close(bank.down_proj.grad, down_grad)
+        else:
+            factors = tuple(bank.down_lora.parameters())
+            grads = torch.autograd.grad(bank.down_lora.delta_weight(), factors, down_grad.float())
+            for factor, grad in zip(factors, grads, strict=True):
+                torch.testing.assert_close(factor.grad, grad)
+        for p in (x, routes, *bank.parameters()):
+            if p.requires_grad:
+                assert p.grad.isfinite().all() and p.grad.count_nonzero()
+            else:
+                assert p.grad is None
+
+
 def test_rwkv7s_flashinfer_mixed_expert_lora() -> None:
     if torch.cuda.get_device_capability() < (12, 0):
         pytest.skip("Requires SM120+")

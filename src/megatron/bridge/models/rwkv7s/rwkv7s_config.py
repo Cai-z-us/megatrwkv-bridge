@@ -45,6 +45,8 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     """Keep this many layers at each end in FP8 in nvfp4_mixed mode."""
     use_flashinfer_grouped_experts: bool | None = None
     """Automatically select FlashInfer grouped NVFP4 on SM12x when unset."""
+    expert_weight_only: bool = False
+    """Use W8A16 or mixed W4A16 routed experts with BF16 dense projections and unquantized EP traffic."""
     prepack_frozen_weights: bool = False
     """Keep execution copies of frozen FlashInfer projections for forward and dgrad."""
     shard_frozen_bf16_master: bool = False
@@ -71,6 +73,15 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
             raise ValueError(f"Unsupported RWKV-7S low_precision_mode: {self.low_precision_mode!r}.")
         if self.use_flashinfer_grouped_experts is not None and type(self.use_flashinfer_grouped_experts) is not bool:
             raise ValueError("use_flashinfer_grouped_experts must be a bool or None.")
+        if type(self.expert_weight_only) is not bool:
+            raise ValueError("expert_weight_only must be a bool.")
+        if self.expert_weight_only:
+            if self.low_precision_mode not in ("fp8", "nvfp4_mixed"):
+                raise ValueError("expert_weight_only requires low_precision_mode='fp8' or 'nvfp4_mixed'.")
+            if self.use_flashinfer_grouped_experts is False:
+                raise ValueError("expert_weight_only requires FlashInfer grouped experts.")
+            if self.ep_all_to_all_fp8 or self.ep_all_to_all_fp8_combine:
+                raise ValueError("expert_weight_only requires ep_all_to_all_fp8 and ep_all_to_all_fp8_combine off.")
         if type(self.prepack_frozen_weights) is not bool:
             raise ValueError("prepack_frozen_weights must be a bool.")
         if type(self.shard_frozen_bf16_master) is not bool:
@@ -97,6 +108,8 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
 
     def resolved_use_flashinfer_grouped_experts(self, device: torch.device | None = None) -> bool:
         """Resolve automatic grouped expert selection on the execution device."""
+        if self.expert_weight_only:
+            return True
         if self.use_flashinfer_grouped_experts is not None:
             return self.use_flashinfer_grouped_experts
         return (
@@ -111,7 +124,7 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
         """Resolve the wire precision from the explicit override or projection settings."""
         if self.ep_all_to_all_fp8 is not None:
             return self.ep_all_to_all_fp8
-        return self.low_precision_mode != "bf16" and self.use_te_projections
+        return not self.expert_weight_only and self.low_precision_mode != "bf16" and self.use_te_projections
 
     def resolved_ep_all_to_all_fp8_combine(self) -> bool:
         """Resolve the FP8 wire setting for combine forward and dispatch backward."""

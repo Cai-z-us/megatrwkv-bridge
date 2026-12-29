@@ -1490,6 +1490,7 @@ def test_sso_te_expert_weights(projection):
         ("low_precision_mode", "fp4"),
         ("low_precision_edge_layers", -1),
         ("use_flashinfer_grouped_experts", 1),
+        ("expert_weight_only", 1),
         ("prepack_frozen_weights", None),
         ("shard_frozen_bf16_master", 0),
         ("shard_frozen_bf16_master", True),
@@ -1507,6 +1508,23 @@ def test_sso_te_expert_weights(projection):
 def test_invalid_precision_and_ep_config(hf_config, field, value):
     with pytest.raises(ValueError, match=field):
         replace(_native_bf16_config(hf_config), **{field: value})
+
+
+def test_weight_only_precision_config(hf_config):
+    cfg = replace(_native_bf16_config(hf_config), low_precision_mode="fp8", expert_weight_only=True)
+    restored = RWKV7SModelConfig.from_dict(cfg.as_dict())
+    assert restored.resolved_use_flashinfer_grouped_experts()
+    assert not restored.resolved_ep_all_to_all_fp8()
+    assert not restored.resolved_ep_all_to_all_fp8_combine()
+    for override in (
+        {"low_precision_mode": "bf16"},
+        {"low_precision_mode": "nvfp4_all"},
+        {"use_flashinfer_grouped_experts": False},
+        {"ep_all_to_all_fp8": True},
+        {"ep_all_to_all_fp8_combine": True},
+    ):
+        with pytest.raises(ValueError, match="expert_weight_only"):
+            replace(cfg, **override)
 
 
 def test_flashinfer_selection(hf_config):

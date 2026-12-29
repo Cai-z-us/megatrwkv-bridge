@@ -119,13 +119,15 @@ def _grouped_lora_wgrad(grad_out: torch.Tensor, inp: torch.Tensor, m_indptr: tor
     return grad
 
 
-def _grouped_bf16(x: torch.Tensor, weight: torch.Tensor, m_indptr: torch.Tensor) -> torch.Tensor:
+def _grouped_bf16(
+    x: torch.Tensor, weight: torch.Tensor, m_indptr: torch.Tensor, *, out_dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
     from megatron.bridge.models.rwkv7s.rwkv7s_config import _flashinfer_op
 
     if not x.size(0):
-        return x.new_empty((0, weight.size(1)))
+        return x.new_empty((0, weight.size(1)), dtype=out_dtype)
     out: torch.Tensor = _flashinfer_op("grouped_mm_bf16")(
-        x.contiguous(), weight.contiguous(), m_indptr, out_dtype=x.dtype, backend="cudnn"
+        x.contiguous(), weight.contiguous(), m_indptr, out_dtype=out_dtype, backend="cudnn"
     )
     return out
 
@@ -160,6 +162,26 @@ def _normalize_nora_a(weight: torch.Tensor) -> torch.Tensor:
 def _lora_delta_weight(a: torch.Tensor, b: torch.Tensor, *, use_nora: bool, scaling: float) -> torch.Tensor:
     a_eff = _normalize_nora_a(a) if use_nora else a.float()
     return (b.float() @ a_eff) * scaling
+
+
+def _merge_expert_weights(
+    weight: torch.Tensor, a: torch.Tensor, b: torch.Tensor, *, use_nora: bool, scaling: float
+) -> torch.Tensor:
+    # Use the same per-expert FP32 matmul during training and export. Batched
+    # matmul can round differently and change codes after the BF16 merge.
+    with torch.autocast("cuda", enabled=False):
+        # Preallocate during export and forward. In backward, stacking avoids a
+        # CopySlices backward that copies the entire bank once per expert.
+        merged = None if torch.is_grad_enabled() else torch.empty_like(weight)
+        rows = []
+        for i, (ai, bi) in enumerate(zip(a.unbind(), b.unbind(), strict=True)):
+            delta = _lora_delta_weight(ai, bi, use_nora=use_nora, scaling=scaling)
+            value = (weight[i].float() + delta).to(weight.dtype)
+            if merged is None:
+                rows.append(value)
+            else:
+                merged[i] = value
+        return torch.stack(rows) if merged is None else merged
 
 
 class _RWKV7LoRALinear(Linear):
