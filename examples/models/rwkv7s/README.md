@@ -55,6 +55,21 @@ tensors on the model device. Sum across data-parallel ranks before dividing
 by the respective token counts. Set `head_metrics_eos_id` back to `None`
 to disable collection.
 
+## Chunked vocabulary readout
+
+With no labels, the model skips AutoDeco and returns FP32 logits by default.
+For a smaller readout, pass `model(tokens, head_chunk_fn=readout)`. The
+callback `readout(logits, start, end)` receives FP32 logits of shape
+`[end - start, vocab_size]` with offsets into the flattened batch. Return
+a compact tensor with one row per token, such as
+`logits.log_softmax(-1).gather(1, ids[start:end])` for flattened token IDs
+of shape `[batch * time, k]`. The model restores the batch and time axes.
+
+The readout and metrics paths use `head_chunk_size` rows per chunk, or
+128 when it is zero. Backward recomputes the projection and readout.
+Keep the callback free of side effects. The model copies each compact
+result so a returned view can release the vocabulary projection.
+
 ## Smoke test and training
 
 Single-GPU smoke test:

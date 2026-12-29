@@ -211,6 +211,36 @@ def test_rwkv7s_parity_and_lora_step(two_round, use_nora, checkpoint_strategy):
             torch.testing.assert_close(param, frozen_before[name], rtol=0, atol=0)
 
 
+def test_rwkv7s_head_chunk_lora_gradients() -> None:
+    torch.manual_seed(2026)
+    config = _tiny_rwkv7s_config()
+    model = RWKV7SModel(_native_bf16_config(config), pg_collection=None).cuda().train()
+    model.head_chunk_size = 24
+    reference = _reference_from_state(config, model.hf.state_dict()).train()
+    peft = RWKV7SLoRA(dim=8, alpha=16)
+    peft.target_modules.append("lm_head")
+    peft(model)
+    peft(reference)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_B" in name:
+                param.normal_(std=1e-3)
+    reference.load_state_dict(model.hf.state_dict())
+    tokens = torch.randint(config.vocab_size, (1, 64), device="cuda")
+    support = torch.randint(config.vocab_size, (64, 5), device="cuda")
+
+    def select(logits: torch.Tensor, start: int, end: int) -> torch.Tensor:
+        return logits.log_softmax(-1).gather(1, support[start:end])
+
+    expected = select(reference(input_ids=tokens, use_cache=False).logits.float()[0], 0, 64)
+    torch.autograd.backward(expected.mean())
+    with patch.object(model.hf.autodeco, "forward", side_effect=AssertionError("unexpected AutoDeco")):
+        actual = model(tokens, head_chunk_fn=select)[0]
+        torch.testing.assert_close(actual, expected)
+        actual.mean().backward()
+    _assert_gradients_match(reference, model.hf)
+
+
 @pytest.mark.parametrize(
     ("checkpoint_chunks", "batch_size", "checkpoint_layers"),
     [

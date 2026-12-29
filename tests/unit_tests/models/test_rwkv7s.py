@@ -8,6 +8,7 @@ import json
 import math
 import runpy
 import sys
+import weakref
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
@@ -885,6 +886,72 @@ def test_chunked_head_metrics(hf_config: Rwkv7sConfig, infctx_chunk_size: int) -
             )
 
 
+def test_chunked_lm_head_skips_autodeco_and_preserves_sapo_projection(hf_config: Rwkv7sConfig) -> None:
+    model = RWKV7SModel(replace(_native_bf16_config(hf_config), head_chunk_size=4), None)
+    tokens = torch.arange(10).view(2, 5)
+    hidden = torch.randn(2, 5, hf_config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    selector = torch.eye(2, hf_config.hidden_size, requires_grad=True)
+    indices = torch.arange(20).view(10, 2)
+    ranges = [(0, 4), (4, 8), (8, 10)]
+    projected: list[int] = []
+    chunks: list[tuple[int, int]] = []
+
+    def project(
+        hidden_states: torch.Tensor,
+        head_spec: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, bool],
+        use_unfused_projections: bool,
+    ) -> torch.Tensor:
+        # SAPO overrides the HF projection to update two vocabulary rows.
+        projected.append(hidden_states.numel() // hidden_states.size(-1))
+        logits = F.linear(hidden_states.float(), head_spec[0].float())
+        return logits.index_add_(-1, torch.tensor([1, 3]), F.linear(hidden_states.float(), selector))
+
+    def readout(logits: torch.Tensor, start: int, end: int) -> torch.Tensor:
+        assert logits.shape == (end - start, hf_config.vocab_size) and logits.dtype == torch.float32
+        chunks.append((start, end))
+        return logits.log_softmax(-1).gather(-1, indices[start:end])
+
+    def pack(tensor: torch.Tensor) -> torch.Tensor:
+        assert not tensor.ndim or tensor.size(-1) != hf_config.vocab_size
+        return tensor
+
+    with (
+        patch.object(model.hf.model, "forward", return_value=SimpleNamespace(last_hidden_state=hidden)),
+        patch.object(model.hf, "_project_lm_head", project),
+        patch.object(model.hf.autodeco, "forward", side_effect=AssertionError("Unexpected AutoDeco call")),
+    ):
+        with pytest.raises(ValueError, match="labels"):
+            model(tokens, labels=tokens, head_chunk_fn=readout)
+        expected = model(tokens).log_softmax(-1).gather(-1, indices.view(2, 5, 2))
+        grads = torch.autograd.grad(expected.sum(), (hidden, selector))
+        projected.clear()
+        with torch.no_grad(), patch.object(modeling, "checkpoint", wraps=checkpoint) as replay:
+            torch.testing.assert_close(model(tokens, head_chunk_fn=readout), expected)
+            replay.assert_not_called()
+        assert projected == [4, 4, 2] and chunks == ranges
+
+        projected.clear()
+        chunks.clear()
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            actual = model(tokens, head_chunk_fn=readout)
+        torch.testing.assert_close(actual, expected)
+        assert projected == [4, 4, 2] and chunks == ranges
+        torch.testing.assert_close(torch.autograd.grad(actual.sum(), (hidden, selector)), grads)
+        assert sorted(projected) == sorted([4, 4, 2] * 2)
+        assert sorted(chunks) == sorted(ranges * 2)
+
+        previous: weakref.ReferenceType[torch.Tensor] | None = None
+
+        def select_view(logits: torch.Tensor, start: int, end: int) -> torch.Tensor:
+            nonlocal previous
+            assert previous is None or previous() is None
+            previous = weakref.ref(logits)
+            return logits[:, :2]
+
+        with torch.no_grad():
+            torch.testing.assert_close(model(tokens, head_chunk_fn=select_view), model(tokens)[:, :, :2])
+
+
 @pytest.mark.parametrize("use_nora", [False, True])
 def test_lora_fused_spec_and_merge(hf_config, use_nora):
     from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec
@@ -1501,9 +1568,11 @@ def test_checkpoint_strategy(hf_config, strategy):
     for layer in model.hf.model.layers:
         assert (getattr(layer.mlp.forward, "func", None) is checkpoint) == (strategy == "selective")
         assert getattr(layer.linear_attn.forward, "func", None) is not checkpoint
+    hidden = torch.zeros(1, 3, hf_config.hidden_size, dtype=torch.bfloat16)
     with (
         patch("transformers.integrations.flash_rwkv2.load_flash_rwkv2") as load,
-        patch.object(model.hf, "forward", return_value=SimpleNamespace(logits=torch.zeros(1))),
+        patch.object(model.hf.model, "forward", return_value=SimpleNamespace(last_hidden_state=hidden)),
+        patch.object(model.hf, "_project_lm_head", return_value=torch.zeros(1, 3, hf_config.vocab_size)),
     ):
         model(torch.ones(1, 3, dtype=torch.long))
         if strategy != "all":

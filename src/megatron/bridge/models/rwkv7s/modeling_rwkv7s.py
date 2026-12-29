@@ -2019,10 +2019,19 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         packed_seq_params: Any = None,
         padding_mask: torch.Tensor | None = None,
         rosa_ids: torch.Tensor | None = None,
+        head_chunk_fn: Callable[[torch.Tensor, int, int], torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Return batch-major logits or unreduced, already-aligned token losses."""
+        """Return batch-major logits, a chunked readout, or aligned token losses.
+
+        Without labels, `head_chunk_fn(logits, start, end)` can reduce each
+        FP32 vocabulary projection to a compact tensor with one row per token.
+        Offsets index the flattened batch. Backward replays the projection and
+        callback, so the callback must be free of side effects.
+        """
         if self.head_metrics and not _RECOMPUTING.get():
             self.head_metrics = {}
+        if head_chunk_fn is not None and labels is not None:
+            raise ValueError("RWKV7S head_chunk_fn cannot be combined with labels.")
         if padding_mask is not None:
             raise ValueError("RWKV7S does not support padded sequence masks.")
         cu_seq_lens_q = None
@@ -2086,19 +2095,8 @@ class RWKV7SModel(_RWKV7ReplicaBase):
                     states = tuple(state.detach() if self.detach_infctx_state else state for state in next_states)
                 return torch.cat(losses, dim=1)
 
-            if labels is not None:
-                outputs = self.hf.model(
-                    input_ids=input_ids,
-                    inputs_embeds=inputs_embeds,
-                    position_ids=position_ids,
-                    attention_mask=attention_mask,
-                    use_cache=False,
-                    rosa_ids=rosa_ids,
-                    cu_seq_lens_q=cu_seq_lens_q,
-                )
-                return self._head_loss(outputs.last_hidden_state, labels)
-
-            return self.hf(
+            backbone = partial(
+                self.hf.model,
                 input_ids=input_ids,
                 inputs_embeds=inputs_embeds,
                 position_ids=position_ids,
@@ -2106,7 +2104,42 @@ class RWKV7SModel(_RWKV7ReplicaBase):
                 use_cache=False,
                 rosa_ids=rosa_ids,
                 cu_seq_lens_q=cu_seq_lens_q,
-            ).logits.float()
+            )
+            if labels is not None:
+                return self._head_loss(backbone().last_hidden_state, labels)
+
+            # Mirror HF's projection selection without computing AutoDeco sampling controls.
+            from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec
+
+            spec = flash_rwkv2_linear_spec(self.hf.lm_head)
+            unfused = spec is None or not self.hf.model._supports_fused_projections(
+                training=self.hf.training or torch.is_grad_enabled()
+            )
+            with torch.no_grad() if self.hf.config.train_autodeco else nullcontext():
+                hidden = backbone(_use_unfused_projections=unfused).last_hidden_state
+
+                # Preserve custom HF projection overrides such as SAPO.
+                project = self.hf._project_lm_head
+                if head_chunk_fn is None:
+                    logits: torch.Tensor = project(hidden, spec, unfused)
+                    return logits.float()
+
+                def readout(rows: torch.Tensor, start: int, end: int) -> torch.Tensor:
+                    # A slice returned by the callback would retain the full vocabulary storage.
+                    return head_chunk_fn(project(rows, spec, unfused).float(), start, end).clone()
+
+                chunks = []
+                rows = hidden.flatten(0, 1)
+                chunk_size = self.head_chunk_size or 128
+                for start in range(0, len(rows), chunk_size):
+                    end = min(start + chunk_size, len(rows))
+                    chunk_args = (rows[start:end], start, end)
+                    if torch.is_grad_enabled():
+                        chunks.append(checkpoint(readout, *chunk_args, use_reentrant=False))
+                    else:
+                        chunks.append(readout(*chunk_args))
+                selected = torch.cat(chunks)
+                return selected.reshape(*hidden.shape[:2], *selected.shape[1:])
 
     @staticmethod
     def _broadcast_scalar_loss(
