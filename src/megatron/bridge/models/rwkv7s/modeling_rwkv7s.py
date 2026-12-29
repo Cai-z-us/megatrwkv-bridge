@@ -109,9 +109,15 @@ class _FlashRWKV7SLinear(torch.nn.Linear):
         """Project with the master or a merged adapter weight."""
         from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
 
+        weight = self.weight if weight is None else weight
+        if x.device.type == "cpu":
+            if self.output_fp32:
+                with torch.autocast("cpu", enabled=False):
+                    return F.linear(x.float(), weight.float())
+            return F.linear(x, weight)
         flash = load_flash_rwkv2()
         project = flash.pretrain_head_linear_bf16 if self.output_fp32 else flash.pretrain_tmix_projection_bf16
-        output: torch.Tensor = project(x, self.weight if weight is None else weight)
+        output: torch.Tensor = project(x, weight)
         return output
 
 
@@ -609,7 +615,7 @@ def _topk_routes(
     local: bool = False,
     expert_weight_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
-    # cuTile consumes token-major slots. Other backends use HF's top-k-position-major order.
+    # Packed inference consumes token-major slots. Other backends use HF's top-k-position-major order.
     if not expert_weight_only:
         top_k_index, top_k_weights = top_k_index.T, top_k_weights.T
     expert_ids, order = top_k_index.reshape(-1).sort(stable=True)
@@ -1343,11 +1349,13 @@ class _PrepackedNVFP4GroupedFn(torch.autograd.Function):
         return dx, dw, None, None, None, None, None
 
 
-_WeightOnlyPack = tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
+_WeightOnlyPack = tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
 
 
 def _pack_weight_only_experts(weight: torch.Tensor, precision: RWKV7SLowPrecisionMode) -> _WeightOnlyPack:
     """Pack the same BF16 expert matrices as the inference weight sync."""
+    if precision == "bf16":
+        return weight, None, None
     if precision == "fp8":
         q, scale = _quantize_expert_fp8(weight)
         return q, None, scale[:, None]
@@ -1419,6 +1427,9 @@ def _weight_only_mm(
     from megatron.bridge.peft.rwkv7 import _grouped_bf16
 
     codes, blocks, scale = pack
+    if scale is None:
+        result: torch.Tensor = _grouped_bf16(x, codes.mT if transpose else codes, indptr)
+        return result
     if blocks is None:
         decoded = codes.bfloat16()
     else:
@@ -1582,12 +1593,20 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
     def _weight_only_pack(self, name: str, master: torch.Tensor, lora: _RWKV7SGroupedLoRA | None) -> _WeightOnlyPack:
         from megatron.bridge.peft.rwkv7 import _merge_expert_weights, _weight_versions
 
+        precision = getattr(self, f"{name}_precision")
+        if precision == "bf16" and lora is None and self.master_group is None:
+            # The full BF16 master is already the execution weight.
+            ensure_params_ready((master,))
+            return master, None, None
         params = (master,) if lora is None else (master, lora.lora_A, lora.lora_B)
         cached = self._weight_only_cache.get(name)
-        if cached is not None and cached[0] == _weight_versions(*params):
-            return cached[1]
+        if cached is not None:
+            if cached[0] == _weight_versions(*params):
+                return cached[1]
+            # Drop stale codes before allocating their replacement after a direct optimizer step.
+            del self._weight_only_cache[name], cached
         # A rollout can populate the cache under inference_mode before training
-        # saves these tensors for backward. Keep only packed codes across calls.
+        # saves these tensors for backward. Keep only the execution weights across calls.
         with torch.inference_mode(False), torch.no_grad():
             # The grouped adapter's forward pre-hook does not run on this path.
             ensure_params_ready(params)
@@ -1596,19 +1615,22 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                 weight = _merge_expert_weights(
                     weight, lora.lora_A, lora.lora_B, use_nora=lora.use_nora, scaling=lora.scaling
                 )
-            pack = _pack_weight_only_experts(weight, getattr(self, f"{name}_precision"))
+            pack = _pack_weight_only_experts(weight, precision)
         self._weight_only_cache[name] = (_weight_versions(*params), pack)
         return pack
 
     def _run_local(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
-        supported = _sm120(routed.device) and routed.dtype == torch.bfloat16 and triton is not None
-        if self.up_precision == self.down_precision == "bf16":
-            if not supported or _flashinfer_op("grouped_mm_bf16") is None:
+        bf16 = self.up_precision == self.down_precision == "bf16"
+        supported = routed.dtype == torch.bfloat16 and triton is not None
+        if bf16 and not self.expert_weight_only:
+            if not supported or not _sm120(routed.device) or _flashinfer_op("grouped_mm_bf16") is None:
                 return super()._run_local(routed, expert_ids)
-        elif not supported:
+        elif not bf16 and not (supported and _sm120(routed.device)):
             raise RuntimeError("RWKV7S FlashInfer low-precision experts require SM120+, BF16 inputs and Triton.")
 
-        if self.expert_weight_only:
+        if self.expert_weight_only and routed.is_cuda:
+            if not supported:
+                raise RuntimeError("RWKV7S expert_weight_only requires BF16 inputs and Triton on CUDA.")
             required = ["grouped_mm_bf16"]
             if self.up_precision == "nvfp4_mixed":
                 required.extend(("scaled_fp4_grouped_quantize", "nvfp4_kv_dequantize"))
@@ -2067,7 +2089,12 @@ class RWKV7SModel(_RWKV7ReplicaBase):
     def _configure_projections(self, model_config: RWKV7SModelConfig) -> None:
         _mark_rwkv7s_fp32_tensors(self.hf)
         convert_module_to_dtype_except_fp32_marked(self.hf, torch.bfloat16)
-        if model_config.use_te_projections or model_config.use_flashinfer_grouped_experts or self.ep_group is not None:
+        if (
+            model_config.expert_weight_only
+            or model_config.use_te_projections
+            or model_config.use_flashinfer_grouped_experts
+            or self.ep_group is not None
+        ):
             _replace_with_te_projections(
                 self.hf,
                 model_config,

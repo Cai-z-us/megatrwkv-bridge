@@ -111,6 +111,15 @@ def _grouped_lora_wgrad(grad_out: torch.Tensor, inp: torch.Tensor, m_indptr: tor
     experts, n, k = m_indptr.numel() - 1, grad_out.size(1), inp.size(1)
     if not inp.size(0):
         return inp.new_zeros((experts, n, k))
+    if inp.device.type == "cpu":
+        offsets = m_indptr.tolist()
+        with torch.autocast("cpu", enabled=False):
+            return torch.stack(
+                [
+                    (grad_out[start:end].float().T @ inp[start:end].float()).to(inp.dtype)
+                    for start, end in zip(offsets, offsets[1:])
+                ]
+            )
     grad = inp.new_empty((experts, n, k))
     bn, bk = (16 if n <= 16 else 32), (16 if k <= 16 else 64)
     _grouped_lora_wgrad_kernel[(triton.cdiv(n, bn), triton.cdiv(k, bk), experts)](
@@ -126,6 +135,16 @@ def _grouped_bf16(
 
     if not x.size(0):
         return x.new_empty((0, weight.size(1)), dtype=out_dtype)
+    if x.device.type == "cpu":
+        offsets = m_indptr.tolist()
+        with torch.autocast("cpu", enabled=False):
+            return torch.cat(
+                [
+                    F.linear(x[start:end].float(), w.float()).to(out_dtype)
+                    for start, end, w in zip(offsets, offsets[1:], weight)
+                    if start != end
+                ]
+            )
     out: torch.Tensor = _flashinfer_op("grouped_mm_bf16")(
         x.contiguous(), weight.contiguous(), m_indptr, out_dtype=out_dtype, backend="cudnn"
     )
@@ -169,7 +188,8 @@ def _normalize_nora_a(weight: torch.Tensor) -> torch.Tensor:
 
 def _lora_delta_weight(a: torch.Tensor, b: torch.Tensor, *, use_nora: bool, scaling: float) -> torch.Tensor:
     a_eff = _normalize_nora_a(a) if use_nora else a.float()
-    return (b.float() @ a_eff) * scaling
+    delta = b.float() @ a_eff
+    return delta if scaling == 1.0 else delta.mul_(scaling)
 
 
 @torch.no_grad()
@@ -183,6 +203,7 @@ def _merge_expert_weights(
         for i, (ai, bi) in enumerate(zip(a.unbind(), b.unbind(), strict=True)):
             delta = _lora_delta_weight(ai, bi, use_nora=use_nora, scaling=scaling)
             merged[i] = delta.add_(weight[i])
+            del delta
         return merged
 
 
@@ -193,6 +214,8 @@ class _MergedLoRAFactors(torch.autograd.Function):
     def forward(
         ctx: Any, output: torch.Tensor, x: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scale: float
     ) -> torch.Tensor:
+        if output.dtype != torch.float32:
+            a, b = a.to(x.dtype), b.to(x.dtype)
         ctx.save_for_backward(x, a, b)
         ctx.scale = scale
         return output
@@ -204,8 +227,12 @@ class _MergedLoRAFactors(torch.autograd.Function):
         dy = grad.reshape(-1, grad.size(-1))
         if ctx.scale != 1.0:
             dy = dy * ctx.scale
-        dy = dy.to(x.dtype)
         # The merged FlashRWKV2 projection already computes the complete input gradient.
+        if dy.dtype == torch.float32:
+            # FP32 head gradients can cancel across rows. Round only the final factor gradients.
+            with torch.autocast(dy.device.type, enabled=False):
+                x = x.float()
+                return grad, None, (dy @ b.float()).T @ x, dy.T @ (x @ a.float().T), None
         return grad, None, (dy @ b).T @ x, dy.T @ (x @ a.T), None
 
 
@@ -259,6 +286,7 @@ class _RWKV7LoRALinear(Linear):
         a = cast(nn.Parameter, self.lora_A["default"].weight)
         b = cast(nn.Parameter, self.lora_B["default"].weight)
         if self._merged_weight_cache is None or self._merged_weight_cache[0] != _weight_versions(weight, a, b):
+            self._merged_weight_cache = None
             # Reuse one rounded copy across microbatches, including activation replay.
             with torch.inference_mode(False), torch.no_grad():
                 merged = self.delta_weight().add_(weight).to(weight.dtype)
@@ -267,9 +295,7 @@ class _RWKV7LoRALinear(Linear):
         output: torch.Tensor = self.base_layer(x, weight=self._merged_weight_cache[1])
         if torch.is_grad_enabled():
             effective_a = _normalize_nora_a(a) if self.use_nora["default"] else a
-            output = _MergedLoRAFactors.apply(
-                output, x, effective_a.to(x.dtype), b.to(x.dtype), self.scaling["default"]
-            )
+            output = _MergedLoRAFactors.apply(output, x, effective_a, b, self.scaling["default"])
         return output
 
     def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:

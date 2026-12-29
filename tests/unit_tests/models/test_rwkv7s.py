@@ -611,6 +611,55 @@ def _check_weight_only_dispatch(
         torch.testing.assert_close(x.grad, x.new_tensor([[4], [4 / 3], [0], [2]]), rtol=0, atol=0)
 
 
+def _check_bf16_expert_parallel(hf_config: Rwkv7sConfig, group: dist.ProcessGroup) -> None:
+    torch.manual_seed(229 + group.rank())
+    experts = max(8, hf_config.num_experts)
+    config = Rwkv7sConfig(**{**hf_config.to_dict(), "num_experts": experts, "num_experts_per_tok": 4})
+    cfg = replace(_native_bf16_config(config), expert_weight_only=True, ep_hierarchical_group_size=2)
+    cfg.expert_model_parallel_size = group.size()
+    cfg.use_cpu_initialization = True
+    model = RWKV7SModel(cfg, Mock(ep=group))
+    bank = model.hf.model.layers[0].mlp.experts
+    x = torch.randn(7 + group.rank(), config.hidden_size, dtype=torch.bfloat16)
+    ids = torch.rand(len(x), experts).topk(4).indices
+    weights = torch.rand(ids.shape, requires_grad=True)
+
+    @torch.no_grad()
+    def reference() -> torch.Tensor:
+        # Reconstruct each BF16 projection independently of the execution cache.
+        gathered = []
+        for name in ("up", "down"):
+            shard = getattr(bank, f"{name}_proj")
+            adapter = getattr(bank, f"{name}_lora")
+            if adapter is not None:
+                delta = torch.stack([adapter.delta_weight(i) for i in range(len(shard))])
+                shard = (shard.float() + delta).bfloat16()
+            full = shard.new_empty((experts, *shard.shape[1:]))
+            dist.all_gather_into_tensor(full, shard, group=group)
+            gathered.append(full)
+        up, down = gathered
+        rows = x[:, None, :, None].float()
+        hidden = (up[ids].float() @ rows).bfloat16().float().relu().square().bfloat16()
+        outputs = (down[ids].float() @ hidden.float()).squeeze(-1).bfloat16()
+        combined = torch.zeros_like(x, dtype=torch.float32)
+        for slot in range(ids.size(1)):
+            combined = (combined + outputs[:, slot].double() * weights[:, slot, None]).float()
+        return combined.bfloat16()
+
+    for adapt in (False, True):
+        if adapt:
+            RWKV7SLoRA(dim=4, expert_dim=4, expert_alpha=8, use_nora=True)(model)
+        optimizer = torch.optim.AdamW((p for p in bank.parameters() if p.requires_grad), lr=0.01)
+        before = checkpoint(bank, x, ids, weights, use_reentrant=False)
+        torch.testing.assert_close(before, reference(), atol=0, rtol=0)
+        before.float().square().sum().backward()
+        optimizer.step()
+        model.update_router_bias()
+        after = bank(x, ids, weights)
+        assert not torch.equal(before, after)
+        torch.testing.assert_close(after, reference(), atol=0, rtol=0)
+
+
 def _rwkv7s_hierarchical_ep_worker(rank, rendezvous, hf_config):
     from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
 
@@ -629,6 +678,7 @@ def _rwkv7s_hierarchical_ep_worker(rank, rendezvous, hf_config):
         assert dist.get_process_group_ranks(local.inter_group) == inter_ranks
         assert _ep_subgroups(world, 2) == (local.intra_group, local.inter_group)
         _check_weight_only_dispatch(hf_config, group=world, intra=local.intra_group, inter=local.inter_group)
+        _check_bf16_expert_parallel(hf_config, world)
 
         generator = torch.Generator().manual_seed(56)
         with torch.no_grad():
@@ -1017,26 +1067,22 @@ def test_weight_only_cache_waits_for_mcore_param_gather(hf_config: Rwkv7sConfig)
     layer = model.hf.model.layers[0]
     dense, bank = layer.linear_attn.r_proj, layer.mlp.experts
     x = torch.eye(hf_config.hidden_size, dtype=torch.bfloat16)
-    with patch(
-        "transformers.integrations.flash_rwkv2.load_flash_rwkv2",
-        return_value=SimpleNamespace(pretrain_tmix_projection_bf16=F.linear),
-    ):
-        old = dense(x)
-        bank._weight_only_pack("up", bank.up_proj, bank.up_lora)
-        model.update_router_bias()
-        dense_bucket = _defer_bucket(dense.lora_A["default"].weight, dense.lora_B["default"].weight)
-        expert_bucket = _defer_bucket(bank.up_lora.lora_A, bank.up_lora.lora_B)
-        actual = dense(x)
-        expert_bucket.assert_not_called()
-        torch.testing.assert_close(actual, (old.float() + 0.125).bfloat16(), atol=0, rtol=0)
-        packed = bank._weight_only_pack("up", bank.up_proj, bank.up_lora)
-        expected = modeling._pack_weight_only_experts((bank.up_proj.float() + 0.125).bfloat16(), "fp8")
-        torch.testing.assert_close(packed[0].view(torch.uint8), expected[0].view(torch.uint8), atol=0, rtol=0)
-        torch.testing.assert_close(packed[2], expected[2], atol=0, rtol=0)
-        torch.testing.assert_close(dense(x), actual, atol=0, rtol=0)
-        assert bank._weight_only_pack("up", bank.up_proj, bank.up_lora) is packed
-        dense_bucket.assert_called_once()
-        expert_bucket.assert_called_once()
+    old = dense(x)
+    bank._weight_only_pack("up", bank.up_proj, bank.up_lora)
+    model.update_router_bias()
+    dense_bucket = _defer_bucket(dense.lora_A["default"].weight, dense.lora_B["default"].weight)
+    expert_bucket = _defer_bucket(bank.up_lora.lora_A, bank.up_lora.lora_B)
+    actual = dense(x)
+    expert_bucket.assert_not_called()
+    torch.testing.assert_close(actual, (old.float() + 0.125).bfloat16(), atol=0, rtol=0)
+    packed = bank._weight_only_pack("up", bank.up_proj, bank.up_lora)
+    expected = modeling._pack_weight_only_experts((bank.up_proj.float() + 0.125).bfloat16(), "fp8")
+    torch.testing.assert_close(packed[0].view(torch.uint8), expected[0].view(torch.uint8), atol=0, rtol=0)
+    torch.testing.assert_close(packed[2], expected[2], atol=0, rtol=0)
+    torch.testing.assert_close(dense(x), actual, atol=0, rtol=0)
+    assert bank._weight_only_pack("up", bank.up_proj, bank.up_lora) is packed
+    dense_bucket.assert_called_once()
+    expert_bucket.assert_called_once()
 
 
 @torch.no_grad()
@@ -1116,30 +1162,28 @@ def test_weight_only_cache_release_before_offload(hf_config: Rwkv7sConfig, opera
     layer = model.hf.model.layers[0]
     dense, bank = layer.linear_attn.r_proj, layer.mlp.experts
     x = torch.randn(2, hf_config.hidden_size, dtype=torch.bfloat16)
-    with patch(
-        "transformers.integrations.flash_rwkv2.load_flash_rwkv2",
-        return_value=SimpleNamespace(pretrain_tmix_projection_bf16=F.linear),
-    ):
-        expected = dense(x)
-        merged = weakref.ref(dense._merged_weight_cache[1])
-        codes = weakref.ref(bank._weight_only_pack("up", bank.up_proj, None)[0])
-        model.update_router_bias(apply_update=False)
-        assert merged() is not None and codes() is not None
-        state = model.state_dict()
-        if operation == "refresh":
-            model.refresh_cache()
-        elif operation == "cpu":
-            model.cpu()
-        elif operation == "to":
-            model.to(device="meta")
-        else:
-            model.load_state_dict(state)
-        assert merged() is None and codes() is None
-        if operation == "to":
-            model.load_state_dict(state, assign=True)
-        torch.testing.assert_close(dense(x), expected, rtol=0, atol=0)
-        packed = bank._weight_only_pack("up", bank.up_proj, None)
-        assert packed is bank._weight_only_pack("up", bank.up_proj, None)
+    expected = dense(x)
+    merged = weakref.ref(dense._merged_weight_cache[1])
+    codes = weakref.ref(bank._weight_only_pack("up", bank.up_proj, None)[0])
+    model.update_router_bias(apply_update=False)
+    assert merged() is not None and codes() is not None
+    state = model.state_dict()
+    if operation == "refresh":
+        model.refresh_cache()
+    elif operation == "cpu":
+        model.cpu()
+    elif operation == "to":
+        model.to(device="meta")
+    else:
+        model.load_state_dict(state)
+    assert merged() is None and codes() is None
+    if operation == "to":
+        model.load_state_dict(state, assign=True)
+    torch.testing.assert_close(dense(x), expected, rtol=0, atol=0)
+    packed = bank._weight_only_pack("up", bank.up_proj, None)
+    model.update_router_bias()
+    assert dense._merged_weight_cache is None
+    assert packed is bank._weight_only_pack("up", bank.up_proj, None)
 
 
 @pytest.mark.parametrize("use_nora", [False, True])
@@ -1148,50 +1192,80 @@ def test_weight_only_dense_adapter_step_and_export(hf_config: Rwkv7sConfig, use_
 
     torch.manual_seed(7)
     bridge = AutoBridge.from_hf_config(hf_config)
-    model = RWKV7SModel(replace(bridge.get_model_config(), expert_weight_only=True), None)
+    model = RWKV7SModel(replace(_native_bf16_config(hf_config), expert_weight_only=True), None)
     peft = RWKV7SLoRA(dim=4, alpha=8, use_nora=use_nora, target_modules=["r_proj"])
     peft(model)
     projection = model.hf.model.layers[0].linear_attn.r_proj
     a, b = projection.lora_A["default"].weight, projection.lora_B["default"].weight
     optimizer = torch.optim.AdamW([a, b], lr=0.01)
     x = torch.randn(2, 7, hf_config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
-    with patch("transformers.integrations.flash_rwkv2.load_flash_rwkv2") as load:
-        load.return_value.pretrain_tmix_projection_bf16.side_effect = F.linear
-        with torch.inference_mode():
-            initial = projection(x)
-        projection(x).float().square().mean().backward()
-        assert b.grad.count_nonzero()
-        optimizer.step()
-        optimizer.zero_grad()
-        x.grad = None
-        with temporary_distributed_context(), torch.no_grad(), torch.autocast("cpu"):
-            exported = dict(bridge.export_hf_weights([model], show_progress=False))
-        merged = exported["model.layers.0.linear_attn.r_proj.weight"]
-        expected = F.linear(x, merged)
-        assert not torch.equal(initial, expected)
-        with patch.object(projection, "delta_weight", wraps=projection.delta_weight) as merge:
-            out = checkpoint(projection, x, use_reentrant=False)
-            torch.testing.assert_close(out, expected, rtol=0, atol=0)
-            with peft.disable_adapter(model):
-                torch.testing.assert_close(projection(x), initial, rtol=0, atol=0)
-            grad = torch.randn_like(out)
-            out.backward(grad)
-            assert merge.call_count == 1
-        torch.testing.assert_close(x.grad, torch.autograd.grad(expected, x, grad)[0], rtol=0, atol=0)
-        effective_a = a.float()
+    with torch.inference_mode():
+        initial = projection(x)
+    projection(x).float().square().mean().backward()
+    assert b.grad.count_nonzero()
+    optimizer.step()
+    optimizer.zero_grad()
+    x.grad = None
+    with temporary_distributed_context(), torch.no_grad(), torch.autocast("cpu"):
+        exported = dict(bridge.export_hf_weights([model], show_progress=False))
+    merged = exported["model.layers.0.linear_attn.r_proj.weight"]
+    expected = F.linear(x, merged)
+    assert not torch.equal(initial, expected)
+    with patch.object(projection, "delta_weight", wraps=projection.delta_weight) as merge:
+        out = checkpoint(projection, x, use_reentrant=False)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        with peft.disable_adapter(model):
+            torch.testing.assert_close(projection(x), initial, rtol=0, atol=0)
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        assert merge.call_count == 1
+    torch.testing.assert_close(x.grad, torch.autograd.grad(expected, x, grad)[0], rtol=0, atol=0)
+    effective_a = a.float()
+    if use_nora:
+        effective_a = effective_a / (effective_a.norm(dim=0, keepdim=True) + 1e-6)
+    update = F.linear(F.linear(x.detach(), effective_a.bfloat16()), b) * 2
+    torch.testing.assert_close((a.grad, b.grad), torch.autograd.grad(update, (a, b), grad), rtol=0, atol=0)
+    # A flat optimizer buffer write bypasses the factor's version counter.
+    saved_b = b.detach().clone()
+    b.data.zero_()
+    model.update_router_bias()
+    torch.testing.assert_close(projection(x), initial, rtol=0, atol=0)
+    b.data.copy_(saved_b)
+    with torch.autocast("cpu"):
+        model.merge_lora()
+    torch.testing.assert_close(model.hf.model.layers[0].linear_attn.r_proj.weight, merged, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("use_nora", [False, True])
+@pytest.mark.parametrize("autocast", [False, True])
+def test_weight_only_head_adapter_fp32_gradients(hf_config: Rwkv7sConfig, use_nora: bool, autocast: bool) -> None:
+    cfg = replace(_native_bf16_config(hf_config), expert_weight_only=True)
+    model = RWKV7SModel(cfg, None)
+    RWKV7SLoRA(dim=2, alpha=2, use_nora=use_nora, target_modules=["lm_head"])(model)
+    head = model.hf.lm_head
+    a, b = head.lora_A["default"].weight, head.lora_B["default"].weight
+    with torch.no_grad():
+        a.zero_()
+        b.zero_()
+        a[0, 0] = b[0, 0] = 1
         if use_nora:
-            effective_a = effective_a / (effective_a.norm(dim=0, keepdim=True) + 1e-6)
-        update = F.linear(F.linear(x.detach(), effective_a.bfloat16()), b) * 2
-        torch.testing.assert_close((a.grad, b.grad), torch.autograd.grad(update, (a, b), grad), rtol=0, atol=0)
-        # A flat optimizer buffer write bypasses the factor's version counter.
-        saved_b = b.detach().clone()
-        b.data.zero_()
-        model.update_router_bias()
-        torch.testing.assert_close(projection(x), initial, rtol=0, atol=0)
-        b.data.copy_(saved_b)
-        with torch.autocast("cpu"):
-            model.merge_lora()
-        torch.testing.assert_close(model.hf.model.layers[0].linear_attn.r_proj.weight, merged, rtol=0, atol=0)
+            # Close normalized columns expose premature rounding of the effective A.
+            a[:, :2] = torch.tensor([[1, 1], [1, 1 + 2**-7]])
+    hidden = torch.zeros(2, hf_config.hidden_size, dtype=torch.bfloat16)
+    hidden[:, 0], hidden[:, 1] = 1, -1
+    dy = torch.zeros(2, hf_config.vocab_size)
+    dy[:, 0] = torch.tensor([0.5 + 2**-10, -0.5])
+
+    with torch.autocast("cpu", enabled=autocast):
+        da, db = torch.autograd.grad(head(hidden), (a, b), dy)
+
+    effective_a = a.float()
+    if use_nora:
+        effective_a = effective_a / (effective_a.norm(dim=0, keepdim=True) + 1e-6)
+    else:
+        assert da[0, 0] == db[0, 0] == 2**-10
+    update = F.linear(F.linear(hidden.float(), effective_a), b.float())
+    torch.testing.assert_close((da, db), torch.autograd.grad(update, (a, b), dy), rtol=0, atol=0)
 
 
 def test_weight_only_head_adapter_step_and_export(hf_config: Rwkv7sConfig) -> None:
@@ -1212,11 +1286,7 @@ def test_weight_only_head_adapter_step_and_export(hf_config: Rwkv7sConfig) -> No
     def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return F.linear(x.float(), weight.float())
 
-    with (
-        patch.object(model.hf.model, "forward", return_value=SimpleNamespace(last_hidden_state=hidden)),
-        patch("transformers.integrations.flash_rwkv2.load_flash_rwkv2") as load,
-    ):
-        load.return_value.pretrain_head_linear_bf16.side_effect = project
+    with patch.object(model.hf.model, "forward", return_value=SimpleNamespace(last_hidden_state=hidden)):
         model(tokens, labels=tokens).mean().backward()
         optimizer.step()
         optimizer.zero_grad()
@@ -1798,14 +1868,14 @@ def test_invalid_precision_and_ep_config(hf_config, field, value):
         replace(_native_bf16_config(hf_config), **{field: value})
 
 
-def test_weight_only_precision_config(hf_config):
-    cfg = replace(_native_bf16_config(hf_config), low_precision_mode="fp8", expert_weight_only=True)
+@pytest.mark.parametrize("mode", ["bf16", "fp8"])
+def test_weight_only_precision_config(hf_config, mode):
+    cfg = replace(_native_bf16_config(hf_config), low_precision_mode=mode, expert_weight_only=True)
     restored = RWKV7SModelConfig.from_dict(cfg.as_dict())
     assert restored.resolved_use_flashinfer_grouped_experts()
     assert not restored.resolved_ep_all_to_all_fp8()
     assert not restored.resolved_ep_all_to_all_fp8_combine()
     for override in (
-        {"low_precision_mode": "bf16"},
         {"low_precision_mode": "nvfp4_all"},
         {"use_flashinfer_grouped_experts": False},
         {"ep_all_to_all_fp8": True},
@@ -1902,20 +1972,73 @@ def test_wkv_checkpoint_contexts():
             assert modeling._RECOMPUTING.get()
 
 
+@pytest.mark.parametrize("use_nora", [None, False, True], ids=["full", "lora", "nora"])
+def test_bf16_merged_expert_gradients_and_export(hf_config: Rwkv7sConfig, use_nora: bool | None) -> None:
+    from megatron.bridge.training.model_load_save import temporary_distributed_context
+
+    torch.manual_seed(701)
+    bridge = AutoBridge.from_hf_config(hf_config)
+    model = RWKV7SModel(replace(_native_bf16_config(hf_config), expert_weight_only=True), None)
+    if use_nora is not None:
+        RWKV7SLoRA(dim=4, expert_dim=4, expert_alpha=8, use_nora=use_nora)(model)
+    bank = model.hf.model.layers[0].mlp.experts
+    optimizer = torch.optim.AdamW(bank.parameters(), lr=0.01)
+    ids = torch.tensor([0, 0, 2, 2, 3])
+    x = torch.randn(len(ids), hf_config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn_like(x)
+    with temporary_distributed_context():
+        for step in range(3):
+            with torch.no_grad():
+                exported = dict(bridge.export_hf_weights([model], show_progress=False))
+            up, down = (
+                exported[f"model.layers.0.mlp.experts.{name}_proj"].detach().clone().requires_grad_()
+                for name in ("up", "down")
+            )
+            # Independent BF16 projections and their full weight gradients, including an empty expert.
+            ref_x = x.detach().requires_grad_()
+            rows = []
+            for i in range(hf_config.num_experts):
+                hidden = F.linear(ref_x[ids == i].float(), up[i].float()).bfloat16()
+                activated = hidden.float().relu().square().bfloat16()
+                rows.append(F.linear(activated.float(), down[i].float()).bfloat16())
+            reference = torch.cat(rows)
+            actual = checkpoint(bank._run_local, x, ids, use_reentrant=False)
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+            if step == 0:
+                initial = actual.detach()
+            else:
+                assert not torch.equal(initial, actual)
+            if step == 2:
+                break
+            dx, du, dd = torch.autograd.grad(reference, (ref_x, up, down), dy)
+            actual.backward(dy)
+            torch.testing.assert_close(x.grad, dx, rtol=0, atol=0)
+            if use_nora is None:
+                assert not bank._weight_only_cache
+                torch.testing.assert_close((bank.up_proj.grad, bank.down_proj.grad), (du, dd), rtol=0, atol=0)
+            else:
+                for name, grad in (("up", du), ("down", dd)):
+                    adapter = getattr(bank, f"{name}_lora")
+                    factors = tuple(adapter.parameters())
+                    expected = torch.autograd.grad(adapter.delta_weight(), factors, grad.float())
+                    torch.testing.assert_close(tuple(p.grad for p in factors), expected, rtol=0, atol=0)
+                model.update_router_bias(apply_update=False)
+                assert len(bank._weight_only_cache) == 2
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            x.grad = None
+            model.update_router_bias()
+            assert not bank._weight_only_cache
+
+
 @pytest.mark.parametrize("use_nora", [False, True])
 def test_weight_only_expert_update(hf_config: Rwkv7sConfig, monkeypatch: pytest.MonkeyPatch, use_nora: bool) -> None:
     from megatron.bridge.training.model_load_save import temporary_distributed_context
 
-    # Replace only the GPU ragged GEMMs. Quantization, merge and the STE run on CPU.
-    def grouped(x: torch.Tensor, w: torch.Tensor, indptr: torch.Tensor, *, out_dtype: torch.dtype) -> torch.Tensor:
-        return torch.cat(
-            [(x[start:end].float() @ wi.float().T).to(out_dtype) for start, end, wi in zip(indptr, indptr[1:], w)]
-        )
-
     weight_grads: dict[torch.Size, torch.Tensor] = {}
 
     def wgrad(dy: torch.Tensor, x: torch.Tensor, indptr: torch.Tensor) -> torch.Tensor:
-        dw = torch.stack([dy[start:end].T @ x[start:end] for start, end in zip(indptr, indptr[1:])])
+        dw: torch.Tensor = _grouped_lora_wgrad(dy, x, indptr)
         weight_grads[dw.shape] = dw
         return dw
 
@@ -1931,9 +2054,7 @@ def test_weight_only_expert_update(hf_config: Rwkv7sConfig, monkeypatch: pytest.
     x = torch.randn(ids.numel(), hf_config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
     monkeypatch.setattr(modeling, "_sm120", lambda device: True)
     monkeypatch.setattr(modeling, "triton", True)
-    monkeypatch.setattr(modeling, "_flashinfer_op", lambda name: grouped)
     monkeypatch.setattr("megatron.bridge.peft.rwkv7._grouped_lora_wgrad", wgrad)
-    monkeypatch.setattr("megatron.bridge.peft.rwkv7._grouped_bf16", grouped)
     with patch.object(modeling, "_quantize_expert_fp8", wraps=modeling._quantize_expert_fp8) as pack:
         with torch.inference_mode():
             original = bank._run_local(x, ids)

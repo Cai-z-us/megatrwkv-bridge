@@ -506,15 +506,15 @@ def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
 
 
 def _cutile_weight_only(
-    x: torch.Tensor, *, ids: torch.Tensor, routes: torch.Tensor, up: torch.Tensor, down: torch.Tensor, fp8: bool
-) -> tuple[torch.Tensor, torch.Tensor]:
+    x: torch.Tensor, *, ids: torch.Tensor, routes: torch.Tensor, up: torch.Tensor, down: torch.Tensor, precision: str
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run the inference backend on independently packed HF exports."""
     from flashinfer import fp4_quantize
     from flashinfer import fused_moe as moe
 
     def pack(weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
         amax = weight.float().abs().amax(dim=(1, 2)).clamp_min(1e-12)
-        if fp8:
+        if precision == "fp8":
             scale = amax / 448
             q = (weight.float() / scale[:, None, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
             return q, scale
@@ -527,15 +527,25 @@ def _cutile_weight_only(
         return torch.stack(packed), torch.stack(blocks), gs.reciprocal()
 
     experts, intermediate, hidden = up.shape
-    backend = moe.CuTileFp8PerTensorBf16Config() if fp8 else moe.CuTileNvfp4Bf16Config()
+    if precision == "bf16":
+        backend, fmt = moe.CuTileBf16Config(), moe.QuantFormat.BF16
+    elif precision == "fp8":
+        backend, fmt = moe.CuTileFp8PerTensorBf16Config(), moe.QuantFormat.FP8PerTensor
+    else:
+        backend, fmt = moe.CuTileNvfp4Bf16Config(), moe.QuantFormat.NVFP4
     config = moe.MoEConfig(
         routing=moe.RoutingConfig(experts, ids.size(1)),
-        quant=moe.QuantConfig(weight=moe.QuantFormat.FP8PerTensor if fp8 else moe.QuantFormat.NVFP4),
+        quant=moe.QuantConfig(weight=fmt, activation=moe.QuantFormat.BF16),
         experts=moe.ExpertConfig(intermediate),
         activation=moe.ReLU2(),
         backend=moe.BackendOptions((backend,)),
     )
     layer = moe.MoELayer(config, device=x.device)
+    inputs = moe.MoEActivationPack(x, None, ids.int().contiguous(), routes)
+    if precision == "bf16":
+        # irwkv stores the BF16 checkpoint as transposed views over contiguous cuTile matrices.
+        weights = {"w1": up.mT.contiguous(), "w2": down.mT.contiguous()}
+        return layer(inputs, moe.MoEWeightPack({"cutile_bf16": weights})), None
     view = backend.prepare_weights(
         *pack(up),
         *pack(down),
@@ -545,7 +555,6 @@ def _cutile_weight_only(
         activation=config.activation,
     )
     runner = layer.runners[0]
-    inputs = moe.MoEActivationPack(x, None, ids.int().contiguous(), routes)
     out = layer(inputs, moe.MoEWeightPack({runner.backend_key: view}))
     # The ungated cuTile runners store the down-projection input in token/slot order.
     activated = runner._workspace.activation_out[: ids.numel()]
@@ -633,8 +642,9 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
                 routes=weights,
                 up=exported[f"{prefix}.up_proj"],
                 down=exported[f"{prefix}.down_proj"],
-                fp8=mode == "fp8" or i == 0,
+                precision="fp8" if i == 0 else mode,
             )
+            assert hidden is not None
             torch.testing.assert_close(bank(batch, ids, weights), expected, rtol=0, atol=0)
             torch.testing.assert_close(actual, expected[: x.size(0)], rtol=0, atol=0)
             down_grad = torch.zeros_like(bank.down_proj)
@@ -657,8 +667,9 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
                 assert p.grad is None
 
 
-def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Compare training with FlashRWKV2 inference on the merged, independently packed HF weights."""
+@pytest.mark.parametrize("mode", ["bf16", "nvfp4_mixed"])
+def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """Compare training with FlashRWKV2 inference on the merged HF weights."""
     from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
 
     from megatron.bridge.training.model_load_save import temporary_distributed_context
@@ -676,7 +687,7 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
     cfg = replace(
         bridge.get_model_config(),
         expert_weight_only=True,
-        low_precision_mode="nvfp4_mixed",
+        low_precision_mode=mode,
         checkpoint_layers=True,
         router_bias_update_rate=1e-3,
     )
@@ -711,7 +722,12 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
     ) -> torch.Tensor:
         torch.testing.assert_close((ids, weights), routes[layer_idx], rtol=0, atol=0)
         return _cutile_weight_only(
-            rows, ids=ids, routes=weights, up=bank.up_proj, down=bank.down_proj, fp8=layer_idx != 1
+            rows,
+            ids=ids,
+            routes=weights,
+            up=bank.up_proj,
+            down=bank.down_proj,
+            precision="fp8" if mode == "nvfp4_mixed" and layer_idx != 1 else mode,
         )[0]
 
     with torch.no_grad(), temporary_distributed_context():

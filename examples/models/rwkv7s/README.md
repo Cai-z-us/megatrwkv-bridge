@@ -45,24 +45,32 @@ The HF config must specify `model_type="rwkv7s"` and
 
 ### Weight-only routed experts for Unified RL
 
-Set `RWKV7SModelConfig.expert_weight_only=True` to match FlashInfer cuTile
-inference on SM12x. Use `low_precision_mode="fp8"` for W8A16 throughout or
-`"nvfp4_mixed"` for W4A16 in interior layers and W8A16 at the edges.
+Set `RWKV7SModelConfig.expert_weight_only=True` for Unified RL. Use
+`low_precision_mode="bf16"` for unquantized BF16 experts, `"fp8"` for
+W8A16 throughout or `"nvfp4_mixed"` for W4A16 in interior layers and W8A16
+at the edges.
 This setting selects FlashInfer grouped experts and disables FP8
 expert-parallel communication. FlashRWKV2 projects TimeMix R/K/V/O and
 the shared experts in BF16. The router returns FP32 weights in the same
 slot order as packed inference. The LM head produces FP32 logits for
 both full and chunked readout.
 
-Bridge merges LoRA and NoRA deltas into the dense and routed expert
-masters in FP32, rounds once to BF16, then quantizes each routed expert
-for execution. HF export uses the same BF16 merge. Microbatches and
-checkpoint replay reuse the merged dense weights and packed expert codes.
-For the 32-layer 34.6B model with adapters on all six dense projections
-and both routed projections, these caches take about 9.1 GiB per rank at
-EP4 and 7.1 GiB at EP8.
+Bridge merges LoRA and NoRA deltas in FP32 and rounds once to BF16 for
+both training and HF export. Only W8A16 and W4A16 experts then undergo
+quantization. A full, unadapted BF16 expert bank uses its master weights
+directly. Microbatches and checkpoint replay reuse the merged projections
+and packed expert codes. The FP32 LM head preserves FP32 upstream gradients
+through both low-rank contractions.
 
-Both projections take BF16 inputs, accumulate in FP32, apply the per-expert
+Estimated execution cache size per rank for the 32-layer 34.6B model
+with adapters on all six dense projections and both routed projections
+
+| Mode | EP4 | EP8 |
+| --- | ---: | ---: |
+| `nvfp4_mixed` | 9.1 GiB | 7.1 GiB |
+| `bf16` | 19 GiB | 12 GiB |
+
+Both projections take BF16 inputs, accumulate in FP32, apply any per-expert
 scale in FP32 and round to BF16. ReLU² runs in FP32 on the rounded up
 projection and returns BF16 input to the down projection. EP dispatch
 sends one input row per token and destination rank. Each rank returns
@@ -165,11 +173,11 @@ bridge.save_hf_pretrained(models, "HF_EXPORT_DIRECTORY")
 
 ## Tests
 
-The weight-only parity tests use FlashInfer's native cuTile W4A16 and
-W8A16 runners on SM12x and require a working `tileiras` compiler.
+The parity tests use FlashInfer's native cuTile BF16, W4A16 and W8A16
+runners on SM12x and require a working `tileiras` compiler.
 `test_rwkv7s_weight_only_inference_after_optimizer_step` runs two AdamW
-updates, reloads the merged HF export and compares router slots, weights
-and logits with training.
+updates in BF16 and mixed NVFP4 modes, reloads the merged HF export and
+compares router slots, weights and logits before and after CPU offload.
 
 ```bash
 timeout 300s uv run --no-sync python -m pytest tests/unit_tests/models/test_rwkv7s.py -q
