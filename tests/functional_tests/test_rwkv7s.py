@@ -578,11 +578,11 @@ def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
             torch.testing.assert_close(weight, unwrapped[name], rtol=0, atol=0)
 
 
-def _cutile_weight_only(
-    x: torch.Tensor, *, ids: torch.Tensor, routes: torch.Tensor, up: torch.Tensor, down: torch.Tensor, precision: str
+def _reference_weight_only(
+    x: torch.Tensor, *, ids: torch.Tensor, routes: torch.Tensor, bank: torch.nn.Module, precision: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run the inference backend on independently packed HF exports."""
-    from flashinfer import fp4_quantize
+    """Check cuTile base projections or independently evaluate each adapted expert in slot order."""
+    from flashinfer import fp4_quantize, grouped_mm_bf16, nvfp4_kv_dequantize
     from flashinfer import fused_moe as moe
 
     def pack(weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -601,7 +601,42 @@ def _cutile_weight_only(
             blocks.append(sf.view(torch.float8_e4m3fn))
         return torch.stack(packed), torch.stack(blocks), gs.reciprocal()
 
+    up, down = bank.up_proj, bank.down_proj
     experts, intermediate, hidden = up.shape
+    if bank.up_lora is not None:
+
+        def project(rows: torch.Tensor, name: str) -> torch.Tensor:
+            adapter = getattr(bank, f"{name}_lora")
+            weight, *scales = pack(getattr(bank, f"{name}_proj"))
+            if precision == "nvfp4_mixed":
+                blocks = scales.pop(0).view(torch.uint8)
+                weight = nvfp4_kv_dequantize(weight.flatten(0, 1), blocks.flatten(0, 1), scales[0].new_ones(1)).view(
+                    experts, weight.size(1), -1
+                )
+            a = adapter.effective_a().bfloat16()
+            result = rows.new_empty((*ids.shape, weight.size(1)))
+            for e in range(experts):
+                index = ids == e
+                xi = rows[index]
+                if not xi.size(0):
+                    continue
+                # Keep cuTile's K reduction order for the unrounded base accumulator.
+                offsets = torch.tensor([0, xi.size(0)], dtype=torch.int32, device=x.device)
+                base = grouped_mm_bf16(xi, weight[e : e + 1].bfloat16(), offsets, out_dtype=torch.float32)
+                if scales:
+                    base.mul_(scales[0][e])
+                h = torch.mm(xi, a[e].T, out_dtype=torch.float32).bfloat16()
+                delta = torch.mm(h, adapter.lora_B[e].T, out_dtype=torch.float32) * adapter.scaling
+                result[index] = (base + delta).bfloat16()
+            return result
+
+        activated = project(x[:, None].expand(-1, ids.size(1), -1), "up").float().relu().square().bfloat16()
+        outputs = project(activated, "down")
+        combined = torch.zeros_like(x, dtype=torch.float32)
+        for slot in range(ids.size(1)):
+            combined = (combined + outputs[:, slot].double() * routes[:, slot, None]).float()
+        return combined.bfloat16(), activated
+
     if precision == "bf16":
         backend, fmt = moe.CuTileBf16Config(), moe.QuantFormat.BF16
     elif precision == "fp8":
@@ -666,8 +701,6 @@ def test_rwkv7s_weight_only_projection_batch_boundary() -> None:
     [("bf16", None), ("fp8", None), ("fp8", False), ("nvfp4_mixed", None), ("nvfp4_mixed", True)],
 )
 def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
-    from megatron.bridge.training.model_load_save import temporary_distributed_context
-
     if torch.cuda.get_device_capability() < (12, 0):
         pytest.skip("Requires SM120+")
     pytest.importorskip("flashinfer")
@@ -695,9 +728,6 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
                 for adapter in (block.mlp.experts.up_lora, block.mlp.experts.down_lora):
                     adapter.lora_B.normal_(std=0.02)
 
-    with temporary_distributed_context(), torch.no_grad():
-        exported = dict(bridge.export_hf_weights([model], show_progress=False))
-
     # Exercise both top-k orders, including the case where sorting by expert reverses the slots.
     selected = (0, 2) if use_nora is None else (2, 0)
     ids = torch.tensor(selected, device="cuda").expand(batch.size(0), -1)
@@ -707,30 +737,27 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
         routes = weights[: x.size(0)].requires_grad_()
         actual = checkpoint(bank, x, ids[: x.size(0)], routes, use_reentrant=False)
         with torch.no_grad():
-            prefix = f"model.layers.{i}.mlp.experts"
-            expected, hidden = _cutile_weight_only(
+            expected, hidden = _reference_weight_only(
                 batch,
                 ids=ids,
                 routes=weights,
-                up=exported[f"{prefix}.up_proj"],
-                down=exported[f"{prefix}.down_proj"],
+                bank=bank,
                 precision="fp8" if i == 0 else mode,
             )
             torch.testing.assert_close(bank(batch, ids, weights), expected, rtol=0, atol=0)
             torch.testing.assert_close(actual, expected[: x.size(0)], rtol=0, atol=0)
-            down_grad = torch.zeros_like(bank.down_proj)
+            down_grad = torch.zeros_like(bank.down_proj if use_nora is None else bank.down_lora.lora_B)
             for j, expert in enumerate(selected):
-                # For sum(output), each output channel has the same straight-through weight gradient.
-                down_grad[expert] = routes[:, j].bfloat16() @ hidden[: x.size(0), j]
+                rows = hidden[: x.size(0), j]
+                dy = routes[:, j].bfloat16()
+                if use_nora is not None:
+                    rows = F.linear(rows, bank.down_lora.effective_a()[expert].bfloat16())
+                    dy = dy * bank.down_lora.scaling
+                down_grad[expert] = dy @ rows
         x.grad = None
         actual.float().sum().backward()
-        if use_nora is None:
-            torch.testing.assert_close(bank.down_proj.grad, down_grad)
-        else:
-            factors = tuple(bank.down_lora.parameters())
-            grads = torch.autograd.grad(bank.down_lora.delta_weight(), factors, down_grad.float())
-            for factor, grad in zip(factors, grads, strict=True):
-                torch.testing.assert_close(factor.grad, grad)
+        target = bank.down_proj if use_nora is None else bank.down_lora.lora_B
+        torch.testing.assert_close(target.grad, down_grad)
         for p in (x, routes, *bank.parameters()):
             if p.requires_grad:
                 assert p.grad.isfinite().all() and p.grad.count_nonzero()
@@ -740,7 +767,7 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
 
 @pytest.mark.parametrize("mode", ["bf16", "nvfp4_mixed"])
 def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
-    """Compare training with FlashRWKV2 inference on the merged HF weights."""
+    """Check inference with merged dense projections and separate expert adapters."""
     from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
 
     from megatron.bridge.training.model_load_save import temporary_distributed_context
@@ -792,16 +819,13 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
     actual = model(tokens)
     assert len(routes) == config.num_hidden_layers
 
-    def infer_experts(
-        rows: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, *, layer_idx: int, bank: Rwkv7sExperts
-    ) -> torch.Tensor:
+    def infer_experts(rows: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, *, layer_idx: int) -> torch.Tensor:
         torch.testing.assert_close((ids, weights), routes[layer_idx], rtol=0, atol=0)
-        return _cutile_weight_only(
+        return _reference_weight_only(
             rows,
             ids=ids,
             routes=weights,
-            up=bank.up_proj,
-            down=bank.down_proj,
+            bank=model.hf.model.layers[layer_idx].mlp.experts,
             precision="fp8" if mode == "nvfp4_mixed" and layer_idx != 1 else mode,
         )[0]
 
@@ -809,10 +833,10 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
         exported = dict(bridge.export_hf_weights([model], show_progress=False))
         reference = _reference_from_state(config, exported)
         reference.train(False)
-        # Use the same shared and routed expert backends as irwkv on the HF inference path.
+        # HF export merges experts, so supply the original base and factors for online inference.
         for i, layer in enumerate(reference.model.layers):
             bank = layer.mlp.experts
-            monkeypatch.setattr(bank, "forward", partial(infer_experts, layer_idx=i, bank=bank))
+            monkeypatch.setattr(bank, "forward", partial(infer_experts, layer_idx=i))
             shared = layer.mlp.shared_experts
             infer_shared = partial(
                 load_flash_rwkv2().pretrain_cmix_shared_experts_bf16,

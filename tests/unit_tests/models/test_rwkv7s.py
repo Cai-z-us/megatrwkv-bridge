@@ -626,21 +626,21 @@ def _check_bf16_expert_parallel(hf_config: Rwkv7sConfig, group: dist.ProcessGrou
 
     @torch.no_grad()
     def reference() -> torch.Tensor:
-        # Reconstruct each BF16 projection independently of the execution cache.
-        gathered = []
-        for name in ("up", "down"):
-            shard = getattr(bank, f"{name}_proj")
-            adapter = getattr(bank, f"{name}_lora")
-            if adapter is not None:
-                delta = torch.stack([adapter.delta_weight(i) for i in range(len(shard))])
-                shard = (shard.float() + delta).bfloat16()
+        def gather(shard: torch.Tensor) -> torch.Tensor:
             full = shard.new_empty((experts, *shard.shape[1:]))
             dist.all_gather_into_tensor(full, shard, group=group)
-            gathered.append(full)
-        up, down = gathered
-        rows = x[:, None, :, None].float()
-        hidden = (up[ids].float() @ rows).bfloat16().float().relu().square().bfloat16()
-        outputs = (down[ids].float() @ hidden.float()).squeeze(-1).bfloat16()
+            return full[ids].float()
+
+        def project(rows: torch.Tensor, name: str) -> torch.Tensor:
+            out = gather(getattr(bank, f"{name}_proj")) @ rows
+            adapter = getattr(bank, f"{name}_lora")
+            if adapter is not None:
+                h = (gather(adapter.effective_a().bfloat16()) @ rows).bfloat16()
+                out += (gather(adapter.lora_B) @ h.float()) * adapter.scaling
+            return out.bfloat16()
+
+        hidden = project(x[:, None, :, None].float(), "up").float().relu().square().bfloat16()
+        outputs = project(hidden.float(), "down").squeeze(-1)
         combined = torch.zeros_like(x, dtype=torch.float32)
         for slot in range(ids.size(1)):
             combined = (combined + outputs[:, slot].double() * weights[:, slot, None]).float()
@@ -1068,19 +1068,20 @@ def test_weight_only_cache_waits_for_mcore_param_gather(hf_config: Rwkv7sConfig)
     dense, bank = layer.linear_attn.r_proj, layer.mlp.experts
     x = torch.eye(hf_config.hidden_size, dtype=torch.bfloat16)
     old = dense(x)
-    bank._weight_only_pack("up", bank.up_proj, bank.up_lora)
+    packed = bank._weight_only_pack("up", bank.up_proj)
     model.update_router_bias()
     dense_bucket = _defer_bucket(dense.lora_A["default"].weight, dense.lora_B["default"].weight)
     expert_bucket = _defer_bucket(bank.up_lora.lora_A, bank.up_lora.lora_B)
     actual = dense(x)
     expert_bucket.assert_not_called()
     torch.testing.assert_close(actual, (old.float() + 0.125).bfloat16(), atol=0, rtol=0)
-    packed = bank._weight_only_pack("up", bank.up_proj, bank.up_lora)
-    expected = modeling._pack_weight_only_experts((bank.up_proj.float() + 0.125).bfloat16(), "fp8")
-    torch.testing.assert_close(packed[0].view(torch.uint8), expected[0].view(torch.uint8), atol=0, rtol=0)
-    torch.testing.assert_close(packed[2], expected[2], atol=0, rtol=0)
+    assert bank._weight_only_pack("up", bank.up_proj) is packed
+    ids = torch.zeros(len(x), dtype=torch.long)
+    with patch.object(modeling, "_sm120", return_value=True), patch.object(modeling, "triton", True):
+        output = bank._run_local(x, ids)
+        bank.up_lora.disable_adapter_layers()
+        assert not torch.equal(output, bank._run_local(x, ids))
     torch.testing.assert_close(dense(x), actual, atol=0, rtol=0)
-    assert bank._weight_only_pack("up", bank.up_proj, bank.up_lora) is packed
     dense_bucket.assert_called_once()
     expert_bucket.assert_called_once()
 
@@ -1164,7 +1165,7 @@ def test_weight_only_cache_release_before_offload(hf_config: Rwkv7sConfig, opera
     x = torch.randn(2, hf_config.hidden_size, dtype=torch.bfloat16)
     expected = dense(x)
     merged = weakref.ref(dense._merged_weight_cache[1])
-    codes = weakref.ref(bank._weight_only_pack("up", bank.up_proj, None)[0])
+    codes = weakref.ref(bank._weight_only_pack("up", bank.up_proj)[0])
     model.update_router_bias(apply_update=False)
     assert merged() is not None and codes() is not None
     state = model.state_dict()
@@ -1180,10 +1181,10 @@ def test_weight_only_cache_release_before_offload(hf_config: Rwkv7sConfig, opera
     if operation == "to":
         model.load_state_dict(state, assign=True)
     torch.testing.assert_close(dense(x), expected, rtol=0, atol=0)
-    packed = bank._weight_only_pack("up", bank.up_proj, None)
+    packed = bank._weight_only_pack("up", bank.up_proj)
     model.update_router_bias()
     assert dense._merged_weight_cache is None
-    assert packed is bank._weight_only_pack("up", bank.up_proj, None)
+    assert packed is bank._weight_only_pack("up", bank.up_proj)
 
 
 @pytest.mark.parametrize("use_nora", [False, True])
@@ -1992,15 +1993,12 @@ def test_wkv_checkpoint_contexts():
             assert modeling._RECOMPUTING.get()
 
 
-@pytest.mark.parametrize("use_nora", [None, False, True], ids=["full", "lora", "nora"])
-def test_bf16_merged_expert_gradients_and_export(hf_config: Rwkv7sConfig, use_nora: bool | None) -> None:
+def test_bf16_expert_gradients_and_export(hf_config: Rwkv7sConfig) -> None:
     from megatron.bridge.training.model_load_save import temporary_distributed_context
 
     torch.manual_seed(701)
     bridge = AutoBridge.from_hf_config(hf_config)
     model = RWKV7SModel(replace(_native_bf16_config(hf_config), expert_weight_only=True), None)
-    if use_nora is not None:
-        RWKV7SLoRA(dim=4, expert_dim=4, expert_alpha=8, use_nora=use_nora)(model)
     bank = model.hf.model.layers[0].mlp.experts
     optimizer = torch.optim.AdamW(bank.parameters(), lr=0.01)
     ids = torch.tensor([0, 0, 2, 2, 3])
@@ -2033,17 +2031,7 @@ def test_bf16_merged_expert_gradients_and_export(hf_config: Rwkv7sConfig, use_no
             dx, du, dd = torch.autograd.grad(reference, (ref_x, up, down), dy)
             actual.backward(dy)
             torch.testing.assert_close(x.grad, dx, rtol=0, atol=0)
-            if use_nora is None:
-                assert not bank._weight_only_cache
-                torch.testing.assert_close((bank.up_proj.grad, bank.down_proj.grad), (du, dd), rtol=0, atol=0)
-            else:
-                for name, grad in (("up", du), ("down", dd)):
-                    adapter = getattr(bank, f"{name}_lora")
-                    factors = tuple(adapter.parameters())
-                    expected = torch.autograd.grad(adapter.delta_weight(), factors, grad.float())
-                    torch.testing.assert_close(tuple(p.grad for p in factors), expected, rtol=0, atol=0)
-                model.update_router_bias(apply_update=False)
-                assert len(bank._weight_only_cache) == 2
+            torch.testing.assert_close((bank.up_proj.grad, bank.down_proj.grad), (du, dd), rtol=0, atol=0)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             x.grad = None
@@ -2052,19 +2040,15 @@ def test_bf16_merged_expert_gradients_and_export(hf_config: Rwkv7sConfig, use_no
 
 
 @pytest.mark.parametrize("use_nora", [False, True])
-def test_weight_only_expert_update(hf_config: Rwkv7sConfig, monkeypatch: pytest.MonkeyPatch, use_nora: bool) -> None:
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+def test_weight_only_expert_update(
+    hf_config: Rwkv7sConfig, monkeypatch: pytest.MonkeyPatch, use_nora: bool, precision: str
+) -> None:
     from megatron.bridge.training.model_load_save import temporary_distributed_context
-
-    weight_grads: dict[torch.Size, torch.Tensor] = {}
-
-    def wgrad(dy: torch.Tensor, x: torch.Tensor, indptr: torch.Tensor) -> torch.Tensor:
-        dw: torch.Tensor = _grouped_lora_wgrad(dy, x, indptr)
-        weight_grads[dw.shape] = dw
-        return dw
 
     torch.manual_seed(413)
     model = RWKV7SModel(
-        replace(_native_bf16_config(hf_config), low_precision_mode="fp8", expert_weight_only=True), None
+        replace(_native_bf16_config(hf_config), low_precision_mode=precision, expert_weight_only=True), None
     )
     RWKV7SLoRA(dim=4, expert_dim=4, expert_alpha=8, use_nora=use_nora)(model)
     bank = model.hf.model.layers[0].mlp.experts
@@ -2074,35 +2058,62 @@ def test_weight_only_expert_update(hf_config: Rwkv7sConfig, monkeypatch: pytest.
     x = torch.randn(ids.numel(), hf_config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
     monkeypatch.setattr(modeling, "_sm120", lambda device: True)
     monkeypatch.setattr(modeling, "triton", True)
-    monkeypatch.setattr("megatron.bridge.peft.rwkv7._grouped_lora_wgrad", wgrad)
-    with patch.object(modeling, "_quantize_expert_fp8", wraps=modeling._quantize_expert_fp8) as pack:
+
+    def project(rows: torch.Tensor, name: str) -> torch.Tensor:
+        weight = getattr(bank, f"{name}_proj")
+        adapter = getattr(bank, f"{name}_lora")
+        scale = torch.ones(len(weight))
+        if precision == "fp8":
+            scale = weight.float().abs().amax(dim=(1, 2)) / 448
+            weight = (weight.float() / scale[:, None, None]).to(torch.float8_e4m3fn)
+        a = adapter.effective_a().bfloat16()
+        outputs = []
+        for i, w in enumerate(weight):
+            xi = rows[ids == i]
+            base = F.linear(xi.float(), w.float()) * scale[i]
+            h = F.linear(xi.float(), a[i].float()).bfloat16()
+            residual = F.linear(h.float(), adapter.lora_B[i].float()) * adapter.scaling
+            outputs.append((base + residual).bfloat16())
+        return torch.cat(outputs)
+
+    hidden = project(x, "up").float().relu().square().bfloat16()
+    expected = project(hidden, "down")
+    params = (x, *bank.up_lora.parameters(), *bank.down_lora.parameters())
+    dy = torch.randn_like(expected)
+    grads = torch.autograd.grad(expected, params, dy)
+    with (
+        patch.object(modeling, "_quantize_expert_fp8", wraps=modeling._quantize_expert_fp8) as pack,
+        patch("megatron.bridge.peft.rwkv7._grouped_lora_wgrad", wraps=_grouped_lora_wgrad) as wgrad,
+    ):
         with torch.inference_mode():
             original = bank._run_local(x, ids)
+        torch.testing.assert_close(original, expected, rtol=0, atol=0)
         trained = checkpoint(bank._run_local, x, ids, use_reentrant=False)
         torch.testing.assert_close(trained, original, rtol=0, atol=0)
-        trained.float().square().sum().backward()
-        assert pack.call_count == 2  # Forward, activation replay and dX share each set of codes.
-        assert x.grad is not None and x.grad.isfinite().all() and x.grad.count_nonzero()
-        for adapter in (bank.up_lora, bank.down_lora):
-            delta = adapter.delta_weight()
-            factors = tuple(adapter.parameters())
-            expected = torch.autograd.grad(delta, factors, weight_grads[delta.shape].float())
-            torch.testing.assert_close(tuple(p.grad for p in factors), expected, rtol=0, atol=0)
+        trained.backward(dy)
+        torch.testing.assert_close(tuple(p.grad for p in params), grads, rtol=0, atol=0)
+        # Only the four low-rank factors need weight gradients, even during checkpoint replay.
+        shapes = [(grad.size(1), inp.size(1)) for (grad, inp, _), _ in wgrad.call_args_list]
+        assert sorted(shapes) == sorted(p.shape[1:] for p in params[1:])
         optimizer.step()
+        model.update_router_bias()
         with torch.no_grad(), temporary_distributed_context():
             updated = bank._run_local(x, ids)
-            assert pack.call_count == 4 and not torch.equal(original, updated)
+            assert not torch.equal(original, updated)
             bridge = AutoBridge.from_hf_config(hf_config)
             exported = dict(bridge.export_hf_weights([model], show_progress=False))
-            for call_args, name in zip(pack.call_args_list[-2:], ("up", "down"), strict=True):
-                merged = exported[f"model.layers.0.mlp.experts.{name}_proj"]
-                torch.testing.assert_close(call_args.args[0], merged, rtol=0, atol=0)
             # MCore updates a flat buffer without bumping individual parameter versions.
             saved_b = bank.down_lora.lora_B.clone()
             bank.down_lora.lora_B.data.zero_()
             model.update_router_bias(apply_update=True)
             assert not torch.equal(updated, bank._run_local(x, ids))
-            bank.down_lora.lora_B.copy_(saved_b)
+            bank.down_lora.disable_adapter_layers()
+            disabled = bank._run_local(x, ids)
+            bank.down_lora.load_state_dict({"lora_B": saved_b}, strict=False)
+            torch.testing.assert_close(bank._run_local(x, ids), disabled, rtol=0, atol=0)
+            bank.down_lora.enable_adapter_layers()
+            torch.testing.assert_close(bank._run_local(x, ids), updated, rtol=0, atol=0)
+            assert pack.call_count == (2 if precision == "fp8" else 0)
             with torch.autocast("cpu", dtype=torch.bfloat16):
                 model.merge_lora()
             for name in ("up_proj", "down_proj"):
