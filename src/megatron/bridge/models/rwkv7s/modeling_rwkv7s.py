@@ -191,8 +191,10 @@ if triton is not None:
         GRAD_R: tl.constexpr,
         BLOCK: tl.constexpr,
     ) -> None:
-        row = tl.program_id(1).to(tl.int64)
-        col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        pid = tl.program_id(0)
+        tiles = tl.cdiv(WIDTH, BLOCK)
+        row = (pid // tiles).to(tl.int64)
+        col = (pid % tiles) * BLOCK + tl.arange(0, BLOCK)
         target = tl.load(targets + row)
         ptr = logits + row * WIDTH + col
         x = tl.load(ptr, col < WIDTH, 0.0)
@@ -330,8 +332,9 @@ class _MergedHeadCrossEntropy(torch.autograd.Function):
         # private to the loss, so reuse their storage for the FP32 gradient.
         logits, targets, maximum, logsum = ctx.saved_tensors
         rows, width = logits.shape
-        _head_ce_backward[(triton.cdiv(width, 1024), rows)](
-            logits, targets, maximum, logsum, grad, width, grad.stride(0), 1024
+        block = 1024
+        _head_ce_backward[(rows * triton.cdiv(width, block),)](
+            logits, targets, maximum, logsum, grad, width, grad.stride(0), block
         )
         return logits, None, None, None
 

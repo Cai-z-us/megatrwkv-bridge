@@ -287,6 +287,34 @@ def test_rwkv7s_merged_head_logprobs_and_gradients(use_nora: bool) -> None:
     assert not actual_grads[0][targets == -100].count_nonzero()
 
 
+def test_rwkv7s_merged_head_ce_large_chunk() -> None:
+    from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+
+    torch.manual_seed(2026)
+    rows = 65536  # One more row than CUDA grid.y supports.
+    config = _tiny_rwkv7s_config()
+    cfg = replace(_native_bf16_config(config), expert_weight_only=True, head_chunk_size=rows)
+    model = RWKV7SModel(cfg, None).cuda().train()
+    RWKV7SLoRA(dim=8, alpha=16, target_modules=["lm_head"])(model)
+    logits = torch.randn(rows, config.vocab_size, device="cuda", dtype=torch.float32, requires_grad=True)
+    targets = torch.randint(config.vocab_size, (rows,), device="cuda")
+    targets[::7] = -100
+
+    # Give each checkpoint replay private logits and check the gradient before the BF16 projection.
+    losses = model._head_loss(logits.unsqueeze(0), targets.unsqueeze(0), project=torch.clone).flatten()
+    maximum, logsum = load_flash_rwkv2().pretrain_head_logprob_stats(logits)
+    logprobs = (logits.detach() - maximum[:, None]) - logsum[:, None]
+    ignored = targets == -100
+    selected = logprobs.gather(1, targets.clamp_min(0)[:, None]).squeeze(1)
+    torch.testing.assert_close(losses, -selected.masked_fill(ignored, 0), rtol=0, atol=0)
+
+    dy = torch.randn_like(losses)
+    (grad,) = torch.autograd.grad(losses, logits, dy)
+    is_target = torch.arange(config.vocab_size, device="cuda") == targets[:, None]
+    expected = (logprobs.exp() - is_target.float()) * dy[:, None]
+    torch.testing.assert_close(grad, expected.masked_fill(ignored[:, None], 0), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     ("checkpoint_chunks", "batch_size", "checkpoint_layers"),
     [
