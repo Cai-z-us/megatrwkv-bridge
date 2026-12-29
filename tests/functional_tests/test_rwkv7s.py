@@ -504,20 +504,51 @@ def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
             torch.testing.assert_close(weight, unwrapped[name], rtol=0, atol=0)
 
 
-def _weight_only_projection(x: torch.Tensor, weight: torch.Tensor, *, fp8: bool) -> torch.Tensor:
-    """Reproduce irwkv's per-expert packing and FlashInfer's output rounding."""
-    amax = weight.float().abs().amax().clamp_min(1e-12)
-    if fp8:
-        scale = amax / 448
-        q = (weight.float() / scale).clamp(-448, 448).to(torch.float8_e4m3fn)
-        return (torch.mm(x, q.bfloat16().T, out_dtype=torch.float32) * scale).bfloat16()
+def _cutile_weight_only(
+    x: torch.Tensor, *, ids: torch.Tensor, routes: torch.Tensor, up: torch.Tensor, down: torch.Tensor, fp8: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run the inference backend on independently packed HF exports."""
+    from flashinfer import fp4_quantize
+    from flashinfer import fused_moe as moe
 
-    import flashinfer
+    def pack(weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        amax = weight.float().abs().amax(dim=(1, 2)).clamp_min(1e-12)
+        if fp8:
+            scale = amax / 448
+            q = (weight.float() / scale[:, None, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+            return q, scale
+        gs = 448 * 6 / amax
+        packed, blocks = [], []
+        for i, w in enumerate(weight):
+            q, sf = fp4_quantize(w, gs[i : i + 1], sf_vec_size=16, is_sf_swizzled_layout=False)
+            packed.append(q.view(torch.uint8))
+            blocks.append(sf.view(torch.float8_e4m3fn))
+        return torch.stack(packed), torch.stack(blocks), gs.reciprocal()
 
-    gs = (448 * 6 / amax).reshape(1)
-    packed, blocks = flashinfer.fp4_quantize(weight, gs, sf_vec_size=16, is_sf_swizzled_layout=True)
-    q = flashinfer.e2m1_and_ufp8sf_scale_to_float(packed.view(torch.uint8), blocks.view(torch.uint8), torch.ones(1))
-    return (torch.mm(x, q.to(x).T, out_dtype=torch.float32) * gs.reciprocal()).bfloat16()
+    experts, intermediate, hidden = up.shape
+    backend = moe.CuTileFp8PerTensorBf16Config() if fp8 else moe.CuTileNvfp4Bf16Config()
+    config = moe.MoEConfig(
+        routing=moe.RoutingConfig(experts, ids.size(1)),
+        quant=moe.QuantConfig(weight=moe.QuantFormat.FP8PerTensor if fp8 else moe.QuantFormat.NVFP4),
+        experts=moe.ExpertConfig(intermediate),
+        activation=moe.ReLU2(),
+        backend=moe.BackendOptions((backend,)),
+    )
+    layer = moe.MoELayer(config, device=x.device)
+    view = backend.prepare_weights(
+        *pack(up),
+        *pack(down),
+        num_local_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        activation=config.activation,
+    )
+    runner = layer.runners[0]
+    inputs = moe.MoEActivationPack(x, None, ids.int().contiguous(), routes)
+    out = layer(inputs, moe.MoEWeightPack({runner.backend_key: view}))
+    # The ungated cuTile runners store the down-projection input in token/slot order.
+    activated = runner._workspace.activation_out[: ids.numel()]
+    return out, activated.view(*ids.shape, intermediate)
 
 
 @pytest.mark.parametrize(
@@ -560,27 +591,30 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
     with temporary_distributed_context(), torch.no_grad():
         exported = dict(bridge.export_hf_weights([model], show_progress=False))
 
+    # Exercise both top-k orders, including the case where sorting by expert reverses the slots.
+    selected = (0, 2) if use_nora is None else (2, 0)
+    ids = torch.tensor(selected, device="cuda").expand(batch.size(0), -1)
+    weights = torch.rand(ids.shape, device="cuda")
     for i in [0, 1] if mode == "nvfp4_mixed" else [1]:
         bank = model.hf.model.layers[i].mlp.experts
-        ids = torch.tensor([0, 2], device="cuda").expand(batch.size(0), -1)
-        weights = torch.rand(ids.shape, device="cuda")
         routes = weights[: x.size(0)].requires_grad_()
         actual = checkpoint(bank, x, ids[: x.size(0)], routes, use_reentrant=False)
         with torch.no_grad():
-            fp8 = mode == "fp8" or i == 0
             prefix = f"model.layers.{i}.mlp.experts"
-            expected = torch.zeros_like(x, dtype=torch.float32)
+            expected, hidden = _cutile_weight_only(
+                batch,
+                ids=ids,
+                routes=weights,
+                up=exported[f"{prefix}.up_proj"],
+                down=exported[f"{prefix}.down_proj"],
+                fp8=mode == "fp8" or i == 0,
+            )
+            torch.testing.assert_close(bank(batch, ids, weights), expected, rtol=0, atol=0)
+            torch.testing.assert_close(actual, expected[: x.size(0)], rtol=0, atol=0)
             down_grad = torch.zeros_like(bank.down_proj)
-            for j, expert in enumerate((0, 2)):
-                up = _weight_only_projection(x, exported[f"{prefix}.up_proj"][expert], fp8=fp8)
-                hidden = up.float().relu().square().bfloat16()
-                down = _weight_only_projection(hidden, exported[f"{prefix}.down_proj"][expert], fp8=fp8)
-                expected += down.float() * routes[:, j, None]
+            for j, expert in enumerate(selected):
                 # For sum(output), each output channel has the same straight-through weight gradient.
-                down_grad[expert] = routes[:, j].bfloat16() @ hidden
-            torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
-            bigger = bank(batch, ids, weights)
-            torch.testing.assert_close(actual, bigger[: x.size(0)], rtol=0, atol=0)
+                down_grad[expert] = routes[:, j].bfloat16() @ hidden[: x.size(0), j]
         x.grad = None
         actual.float().sum().backward()
         if use_nora is None:

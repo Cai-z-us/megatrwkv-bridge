@@ -423,7 +423,12 @@ class _DispatchAllToAll(torch.autograd.Function):
 
 
 def _reduce_routes(
-    rows: torch.Tensor, weights: torch.Tensor | None, order: torch.Tensor, offsets: torch.Tensor
+    rows: torch.Tensor,
+    weights: torch.Tensor | None,
+    order: torch.Tensor,
+    offsets: torch.Tensor,
+    *,
+    fuse_weights: bool = False,
 ) -> torch.Tensor:
     num_unique, width = offsets.numel() - 1, rows.size(1)
     combined = rows.new_empty((num_unique, width))
@@ -437,7 +442,7 @@ def _reduce_routes(
         *rows.stride(),
         weights.stride(0) if weights is not None else 0,
         256,
-        enable_fp_fusion=False,
+        enable_fp_fusion=fuse_weights,
     )
     return combined
 
@@ -482,11 +487,13 @@ class _WeightedPreCombine(torch.autograd.Function):
         recv_indices: torch.Tensor,
         num_unique: int,
         layout: tuple[torch.Tensor, torch.Tensor] | None = None,
+        fuse_weights: bool = False,
     ) -> torch.Tensor:
         ctx.save_for_backward(local_out, route_weights, recv_indices)
         width = local_out.size(1)
         if triton is not None and local_out.is_cuda and num_unique:
-            return _reduce_routes(local_out, route_weights, *(layout or _route_layout(recv_indices, num_unique)))
+            order, offsets = layout or _route_layout(recv_indices, num_unique)
+            return _reduce_routes(local_out, route_weights, order, offsets, fuse_weights=fuse_weights)
         combined = local_out.new_zeros((num_unique, width), dtype=torch.float32)
         combined.index_add_(0, recv_indices, local_out.float() * route_weights.float().unsqueeze(-1))
         return combined.to(local_out.dtype)
@@ -520,7 +527,7 @@ class _WeightedPreCombine(torch.autograd.Function):
             grad = grad_combined.index_select(0, recv_indices).float()
             grad_local = (grad * route_weights.float()[:, None]).to(local_out.dtype) if need_local else None
             grad_weights = (grad * local_out.float()).sum(-1).to(route_weights.dtype) if need_weights else None
-        return grad_local, grad_weights, None, None, None
+        return grad_local, grad_weights, None, None, None, None
 
 
 class _CombineAllToAll(torch.autograd.Function):
@@ -700,6 +707,7 @@ def _dispatch_experts(
     local_num_experts: int,
     ep_group: dist.ProcessGroup | None,
     run_local: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    expert_weight_only: bool = False,
     fp8: bool = False,
     fp8_combine: bool = False,
     intra_group: dist.ProcessGroup | None = None,
@@ -708,26 +716,37 @@ def _dispatch_experts(
 ) -> torch.Tensor:
     """Dispatch unique token rows per EP rank or subgroup and combine their contributions."""
     ep_size = get_pg_size(ep_group)
-    expert_ids, token_indices, weights = _topk_routes(
-        hidden_states, top_k_index, top_k_weights, local_num_experts * ep_size, local=ep_size == 1
-    )
     if ep_size == 1:
+        layout: tuple[torch.Tensor, torch.Tensor] | None
+        if expert_weight_only:
+            # Invert the expert sort to match cuTile's FP32 fused multiply-add in top-k slot order.
+            top_k = top_k_index.size(1)
+            expert_ids, slots = top_k_index.flatten().sort(stable=True)
+            token_indices = slots // top_k
+            weights = top_k_weights.flatten().index_select(0, slots)
+            offsets = torch.arange(hidden_states.size(0) + 1, device=slots.device, dtype=torch.int32) * top_k
+            layout = (slots.argsort(), offsets)
+            routed = _GatherRoutes.apply(hidden_states, token_indices, *layout)
+        else:
+            expert_ids, token_indices, weights = _topk_routes(
+                hidden_states, top_k_index, top_k_weights, local_num_experts, local=True
+            )
+            routed, layout = _gather_routes(hidden_states, token_indices)
         # Keep a fixed route count. Zero the sorted sentinel tail before quantization
         # so even a completely masked token cannot affect the activation scale.
         masked = expert_ids == local_num_experts
-        routed, layout = _gather_routes(hidden_states, token_indices)
         routed.masked_fill_(masked[:, None], 0)
         weights = weights.masked_fill(masked, 0)
         rows = run_local(routed, expert_ids.clamp_max_(local_num_experts - 1))
-        combined: torch.Tensor = _WeightedPreCombine.apply(rows, weights, token_indices, hidden_states.size(0), layout)
+        combined: torch.Tensor = _WeightedPreCombine.apply(
+            rows, weights, token_indices, hidden_states.size(0), layout, expert_weight_only
+        )
         return combined.to(hidden_states.dtype)
 
     assert ep_group is not None
     dispatch = _EPDispatch(
         hidden_states,
-        expert_ids,
-        token_indices,
-        weights,
+        *_topk_routes(hidden_states, top_k_index, top_k_weights, local_num_experts * ep_size),
         experts_per_peer=local_num_experts * get_pg_size(intra_group),
         group=inter_group if inter_group is not None else ep_group,
         fp8=fp8,
@@ -792,6 +811,7 @@ class _Rwkv7sEPExperts(torch.nn.Module):
     """Share the EP transport between native and TE expert projections."""
 
     local_num_experts: int
+    expert_weight_only: bool = False
 
     def __init__(
         self,
@@ -832,6 +852,7 @@ class _Rwkv7sEPExperts(torch.nn.Module):
             local_num_experts=self.local_num_experts,
             ep_group=self.ep_group,
             run_local=self._run_local,
+            expert_weight_only=self.expert_weight_only,
             fp8=self.ep_all_to_all_fp8,
             fp8_combine=self.ep_all_to_all_fp8_combine,
             intra_group=self.intra_group,

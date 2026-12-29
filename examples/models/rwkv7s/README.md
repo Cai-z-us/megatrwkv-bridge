@@ -54,8 +54,9 @@ enabled LoRA or NoRA adapters into the expert weights before quantization.
 
 Both projections take BF16 inputs, accumulate in FP32, apply the per-expert
 scale in FP32 and round to BF16. ReLU² runs in FP32 on the rounded up
-projection and returns BF16 input to the down projection. Routing weights
-and the sum across experts use FP32 on the rounded down projection.
+projection and returns BF16 input to the down projection. With EP=1,
+Bridge combines the rounded down projections in top-k slot order using
+FP32 fused multiply-add. Distributed EP retains its per-rank reduction.
 
 ## Fused head metrics
 
@@ -140,6 +141,9 @@ bridge.save_hf_pretrained(models, "HF_EXPORT_DIRECTORY")
 ```
 
 ## Tests
+
+The weight-only parity test uses FlashInfer's native cuTile W4A16 and
+W8A16 runners on SM12x and requires a working `tileiras` compiler.
 
 ```bash
 timeout 300s uv run --no-sync python -m pytest tests/unit_tests/models/test_rwkv7s.py -q
