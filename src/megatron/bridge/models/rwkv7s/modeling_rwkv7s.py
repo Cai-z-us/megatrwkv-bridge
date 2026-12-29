@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from functools import cache, partial
 from itertools import accumulate
 from types import MethodType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import torch
 import torch.distributed as dist
@@ -24,7 +24,7 @@ from megatron.core.transformer.module import (
     convert_module_to_dtype_except_fp32_marked,
     mark_keep_in_fp32,
 )
-from megatron.core.utils import get_pg_rank, get_pg_size, make_sharded_tensor_for_checkpoint
+from megatron.core.utils import ensure_params_ready, get_pg_rank, get_pg_size, make_sharded_tensor_for_checkpoint
 from torch.utils.checkpoint import checkpoint
 
 from megatron.bridge.models.rwkv7.modeling_rwkv7 import _RWKV7ReplicaBase
@@ -1531,6 +1531,11 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             self.register_buffer(f"{name}_fp8", None, persistent=False)
             self.register_buffer(f"{name}_fp8_scale", None, persistent=False)
 
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
+        self._weight_only_cache.clear()
+        super()._apply(fn, recurse=recurse)  # type: ignore[no-untyped-call]  # PyTorch's Module._apply is untyped.
+        return self
+
     def _uses_nvfp4(self, name: str) -> bool:
         return (
             getattr(self, f"{name}_precision") in ("nvfp4_all", "nvfp4_mixed")
@@ -1577,20 +1582,22 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
     def _weight_only_pack(self, name: str, master: torch.Tensor, lora: _RWKV7SGroupedLoRA | None) -> _WeightOnlyPack:
         from megatron.bridge.peft.rwkv7 import _merge_expert_weights, _weight_versions
 
-        key = _weight_versions(master) if lora is None else _weight_versions(master, lora.lora_A, lora.lora_B)
+        params = (master,) if lora is None else (master, lora.lora_A, lora.lora_B)
         cached = self._weight_only_cache.get(name)
-        if cached is not None and cached[0] == key:
+        if cached is not None and cached[0] == _weight_versions(*params):
             return cached[1]
         # A rollout can populate the cache under inference_mode before training
         # saves these tensors for backward. Keep only packed codes across calls.
         with torch.inference_mode(False), torch.no_grad():
+            # The grouped adapter's forward pre-hook does not run on this path.
+            ensure_params_ready(params)
             weight = _gather_master_rows(master, self.master_group)
             if lora is not None:
                 weight = _merge_expert_weights(
                     weight, lora.lora_A, lora.lora_B, use_nora=lora.use_nora, scaling=lora.scaling
                 )
             pack = _pack_weight_only_experts(weight, getattr(self, f"{name}_precision"))
-        self._weight_only_cache[name] = (key, pack)
+        self._weight_only_cache[name] = (_weight_versions(*params), pack)
         return pack
 
     def _run_local(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
@@ -1929,6 +1936,11 @@ def _rwkv7s_ep_feed_forward(
     return output.view_as(hidden_states), state_out
 
 
+def _ensure_fused_weights(*args: Any, modules: tuple[torch.nn.Module, ...]) -> None:
+    """Wait at the consuming HF block for children whose forward is bypassed by a fused op."""
+    ensure_params_ready(param for module in modules for param in module.parameters())
+
+
 def _mask_labels(labels: torch.Tensor, loss_mask: torch.Tensor | None) -> torch.Tensor:
     """Apply Megatron's loss_mask to already-shifted labels for HF scalar losses."""
     return labels if loss_mask is None else labels.masked_fill(~(loss_mask > 0), -100)
@@ -2030,8 +2042,27 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         )
         if model_config.freeze_inactive_modules:
             self._freeze_inactive_modules()
+        self._register_fused_weight_hooks()
         if self.router_bias_update_rate > 0:
             self._register_router_load_hooks()
+
+    def _register_fused_weight_hooks(self) -> None:
+        # HF passes these weights directly to FlashRWKV2. Keep the final norm's
+        # gather overlapped with the backbone and leave MoE dispatch independent.
+        backbone = self.hf.model
+        backbone.register_forward_pre_hook(partial(_ensure_fused_weights, modules=(backbone.embedding_norm,)))
+        backbone.layers[-1].register_forward_hook(partial(_ensure_fused_weights, modules=(backbone.norm,)))
+        for layer in backbone.layers:
+            attn, mlp = layer.linear_attn, layer.mlp
+            # Only native nn.Linear projections are fused into TimeMix. The
+            # weight-only and TE projections run their own forward hooks.
+            native = type(attn.r_proj) is torch.nn.Linear
+            inputs = (layer.input_layernorm, layer.post_attention_layernorm, attn if native else attn.g_norm)
+            layer.register_forward_pre_hook(partial(_ensure_fused_weights, modules=inputs))
+            epilogue: tuple[torch.nn.Module, ...] = (mlp.s_emb, mlp.rosa_emb, mlp.rosa_proj)
+            if native:  # Packed inference reads the router weight directly.
+                epilogue += (mlp.gate,)
+            mlp.register_forward_pre_hook(partial(_ensure_fused_weights, modules=epilogue))
 
     def _configure_projections(self, model_config: RWKV7SModelConfig) -> None:
         _mark_rwkv7s_fp32_tensors(self.hf)
@@ -2053,7 +2084,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         return group
 
     def refresh_cache(self) -> None:
-        """Repack frozen projections after in-place HF import or Megatron weight refit."""
+        """Drop weight-only execution caches or repack prepacked frozen projections after refit."""
         from megatron.bridge.peft.rwkv7 import _RWKV7LoRALinear
 
         for module in self.hf.modules():
@@ -2257,9 +2288,9 @@ class RWKV7SModel(_RWKV7ReplicaBase):
     def _accumulate_head_metrics(
         self, hidden: torch.Tensor, labels: torch.Tensor, losses: torch.Tensor, eos_id: int
     ) -> None:
-        from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec, load_flash_rwkv2
+        from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
 
-        spec = flash_rwkv2_linear_spec(self.hf.lm_head)
+        spec = self._head_spec()
         if spec is None:
             if not self._uses_merged_head():
                 raise ValueError("RWKV7S head metrics require a FlashRWKV2-compatible LM head.")
@@ -2413,10 +2444,8 @@ class RWKV7SModel(_RWKV7ReplicaBase):
     def _head_readout(
         self, hidden: torch.Tensor, head_chunk_fn: Callable[[torch.Tensor, int, int], torch.Tensor] | None
     ) -> torch.Tensor:
-        from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec
-
         # Select the FP32 head independently of the backbone and preserve SAPO overrides.
-        spec = flash_rwkv2_linear_spec(self.hf.lm_head)
+        spec = self._head_spec()
         project = self.hf._project_lm_head
         if head_chunk_fn is None:
             logits: torch.Tensor = project(hidden, spec, spec is None)

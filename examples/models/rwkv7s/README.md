@@ -10,17 +10,17 @@ operators (including `pretrain_tmix_wkv_prepare_from_kv_bf16`,
 
 Use this project's uv-managed environment and pinned Megatron-LM submodule.
 RWKV-7S training uses
-[FlashRWKV2 0.2.0a12](https://github.com/rwkv-rs/FlashRWKV2/commit/463deb64f2be0264c92e136d11a676da051040f4)
+[FlashRWKV2 0.2.0a12](https://github.com/rwkv-rs/FlashRWKV2/commit/a55ae9b14ecf2542efb0319ee9661afb709584c2)
 and
-[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/c17d766cf1bab562afb0874e6308e05c8e2c6348).
+[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/4e5c05744232718385116b9c3a514cd3ccca2c47).
 Use a CUDA PyTorch build in the range `>=2.11,<2.15` with the corresponding
 [tokenizers-rwkv](https://github.com/rwkv-rs/tokenizers-rwkv) implementation
 installed:
 
 ```bash
 timeout 300s uv --no-config pip install --python .venv/bin/python \
-  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@463deb64f2be0264c92e136d11a676da051040f4' \
-  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@c17d766cf1bab562afb0874e6308e05c8e2c6348'
+  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@a55ae9b14ecf2542efb0319ee9661afb709584c2' \
+  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@4e5c05744232718385116b9c3a514cd3ccca2c47'
 ```
 
 Run the examples with `uv run --no-sync` to retain the installed RWKV runtime.
@@ -73,8 +73,13 @@ When using Megatron's distributed optimizer, register
 `RWKV7SRouterBiasCallback` even at a zero router bias update rate. Custom
 training loops can call `model.update_router_bias(apply_update=step_succeeded)`
 after each step. This invalidates changed execution weights when the
-optimizer writes flat buffers. Call `model.refresh_cache()` after refitting
-the model or replacing adapter buffers in place.
+optimizer writes flat buffers. With `overlap_param_gather`, a cache miss
+waits for the participating MCore buckets before merging or packing.
+
+`model.cpu()`, `model.to(...)` and `model.load_state_dict(...)` discard
+execution caches. The next forward rebuilds each entry on demand.
+Call `model.refresh_cache()` before offloading raw parameter buffers
+directly, or after refitting weights or replacing adapter buffers in place.
 
 ## Fused head metrics
 

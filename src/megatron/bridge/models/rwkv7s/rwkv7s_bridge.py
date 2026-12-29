@@ -8,6 +8,7 @@ from copy import copy
 from dataclasses import replace
 
 import torch
+from megatron.core.utils import ensure_params_ready
 from torch.distributed.tensor import DTensor
 from transformers import PretrainedConfig
 
@@ -50,6 +51,8 @@ _RWKV7S_MLP_PARAMS = (
 class _RWKV7SMapping(ReplicatedMapping):
     """Convert a DP-partitioned frozen master one projection at a time."""
 
+    export_adapter: _RWKV7SGroupedLoRA | None = None
+
     def hf_to_megatron(self, hf_weights: torch.Tensor, megatron_module: torch.nn.Module) -> torch.Tensor:
         """Select the local master rows before transferring the tensor."""
         group = getattr(megatron_module, "master_group", None)
@@ -60,14 +63,15 @@ class _RWKV7SMapping(ReplicatedMapping):
     ) -> dict[str, torch.Tensor]:
         """Reassemble the full BF16 weight before adapter merging and EP export."""
         if megatron_weights is not None:
+            adapter = self.export_adapter
+            params = (megatron_weights,) if adapter is None else (megatron_weights, adapter.lora_A, adapter.lora_B)
+            ensure_params_ready(params)
             megatron_weights = _gather_master_rows(megatron_weights, getattr(megatron_module, "master_group", None))
         return super().megatron_to_hf(megatron_weights, megatron_module)
 
 
 class _ReplicatedExpertMapping(_RWKV7SMapping):
     """Map local expert weights to the packed HF bank, with replication over ETP."""
-
-    export_adapter: _RWKV7SGroupedLoRA | None = None
 
     @property
     def is_expert(self) -> bool:

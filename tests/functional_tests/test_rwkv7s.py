@@ -731,6 +731,11 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
             monkeypatch.setattr(shared, "forward", infer_shared)
         expected = reference(tokens, use_cache=False).logits
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    del actual
+    routes.clear()
+    with torch.no_grad():
+        model.cpu().to(tokens.device)
+        torch.testing.assert_close(model(tokens), expected, rtol=0, atol=0)
 
 
 def test_rwkv7s_flashinfer_mixed_expert_lora() -> None:

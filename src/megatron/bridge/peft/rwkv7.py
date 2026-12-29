@@ -8,13 +8,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import accumulate
-from typing import Any, cast
+from typing import Any, Self, cast
 from zlib import crc32
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from megatron.core.utils import get_pg_rank, get_pg_size, unwrap_model
+from megatron.core.utils import ensure_params_ready, get_pg_rank, get_pg_size, unwrap_model
 from peft.tuners.lora.config import LoraConfig
 from peft.tuners.lora.layer import Linear
 from torch import nn
@@ -216,6 +216,16 @@ class _RWKV7LoRALinear(Linear):
     _merge_on_forward: bool = False
     _merged_weight_cache: tuple[_WeightVersions, torch.Tensor] | None = None
 
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
+        # This execution copy is not a buffer and must not pin the old device.
+        self._merged_weight_cache = None
+        super()._apply(fn, recurse=recurse)  # type: ignore[no-untyped-call]  # PyTorch's Module._apply is untyped.
+        return self
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        self._merged_weight_cache = None
+        super()._load_from_state_dict(*args, **kwargs)
+
     @property
     def _adapter_enabled(self) -> bool:
         return not self.disable_adapters
@@ -232,12 +242,15 @@ class _RWKV7LoRALinear(Linear):
         """Keep the delta in FP32 for a single rounding step when merging a master."""
         a = cast(nn.Parameter, self.lora_A[adapter].weight)
         b = cast(nn.Parameter, self.lora_B[adapter].weight)
+        # Direct reads bypass the owning linear modules' DDP forward pre-hooks.
+        ensure_params_ready((self.base_layer.weight, a, b))
         with torch.autocast(a.device.type, enabled=False):
             return _lora_delta_weight(a, b, use_nora=self.use_nora[adapter], scaling=self.scaling[adapter])
 
     def get_delta_weight(self, adapter: str) -> torch.Tensor:
         """Return the base-dtype delta expected by PEFT's merge and unmerge."""
         if not getattr(self, "use_nora", {}).get(adapter, False):
+            ensure_params_ready((self.base_layer.weight, self.lora_A[adapter].weight, self.lora_B[adapter].weight))
             return super().get_delta_weight(adapter)
         return self.delta_weight(adapter).to(self.get_base_layer().weight.dtype)
 
@@ -245,12 +258,12 @@ class _RWKV7LoRALinear(Linear):
         weight = cast(nn.Parameter, self.base_layer.weight)
         a = cast(nn.Parameter, self.lora_A["default"].weight)
         b = cast(nn.Parameter, self.lora_B["default"].weight)
-        versions = _weight_versions(weight, a, b)
-        if self._merged_weight_cache is None or self._merged_weight_cache[0] != versions:
+        if self._merged_weight_cache is None or self._merged_weight_cache[0] != _weight_versions(weight, a, b):
             # Reuse one rounded copy across microbatches, including activation replay.
             with torch.inference_mode(False), torch.no_grad():
                 merged = self.delta_weight().add_(weight).to(weight.dtype)
-            self._merged_weight_cache = versions, merged
+            # The gather callback can replace storage or bump a factor's version.
+            self._merged_weight_cache = _weight_versions(weight, a, b), merged
         output: torch.Tensor = self.base_layer(x, weight=self._merged_weight_cache[1])
         if torch.is_grad_enabled():
             effective_a = _normalize_nora_a(a) if self.use_nora["default"] else a
@@ -265,6 +278,7 @@ class _RWKV7LoRALinear(Linear):
             return self._project_merged(x)
         if not getattr(self, "use_nora", {}).get("default", False) or self.disable_adapters or self.merged:
             return super().forward(x, *args, **kwargs)
+        ensure_params_ready((self.lora_A["default"].weight, self.lora_B["default"].weight))
         a = _normalize_nora_a(self.lora_A["default"].weight).to(x.dtype)
         b = self.lora_B["default"].weight.to(x.dtype)
         return self.base_layer(x) + F.linear(F.linear(x, a), b) * self.scaling["default"]
@@ -407,12 +421,14 @@ class _RWKV7SGroupedLoRA(nn.Module):
 
     def merge_into(self, experts: nn.Module, name: str, merge: Callable[[torch.Tensor, torch.Tensor], object]) -> None:
         """Apply each local delta, delegating ownership and repacking to sharded experts."""
+        projection = getattr(experts, f"{name}_proj")
+        weights = (projection,) if isinstance(projection, torch.Tensor) else projection.parameters()
+        ensure_params_ready((self.lora_A, self.lora_B, *weights))
         with torch.autocast(self.lora_A.device.type, enabled=False):
             merge_lora = getattr(experts, "merge_lora_and_refresh", None)
             if merge_lora is not None:
                 merge_lora(name, self, merge)
                 return
-            projection = getattr(experts, f"{name}_proj")
             for i in range(self.local_num_experts):
                 merge(_expert_weight(projection, i), self.delta_weight(i))
 

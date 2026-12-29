@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 from megatron.core.distributed.fsdp.src.megatron_fsdp.megatron_fsdp import MegatronFSDP
-from megatron.core.utils import unwrap_model
+from megatron.core.utils import ensure_params_ready, unwrap_model
 from transformers import PretrainedConfig
 
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
@@ -71,6 +71,16 @@ class RWKV7Bridge(MegatronModelBridge):
     def _adapter_target_modules(self, adapter_weight_names: Iterable[str]) -> list[str]:
         """Limit PEFT reload to projections that have exported weights."""
         return sorted({_split_hf_lora_weight_name(name)[0] for name in adapter_weight_names})
+
+    def materialize_adapter_weights(self, adapter_tasks: list[AdapterWeightConversionTask]) -> list[AdapterWeight]:
+        """Wait for the current adapter's buckets before merged or adapter-only export."""
+        ensure_params_ready(
+            task.param_weight
+            for adapter in adapter_tasks
+            for task in (adapter.linear_in_task, adapter.linear_out_task)
+        )
+        weights: list[AdapterWeight] = super().materialize_adapter_weights(adapter_tasks)
+        return weights
 
     def _merge_lora_adapter_weights(
         self,

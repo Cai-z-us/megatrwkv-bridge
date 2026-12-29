@@ -9,7 +9,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.utils import make_sharded_tensor_for_checkpoint
+from megatron.core.utils import ensure_params_ready, make_sharded_tensor_for_checkpoint
 from torch.utils.checkpoint import checkpoint
 
 from megatron.bridge.models.rwkv7.rwkv7_config import RWKV7ModelConfig
@@ -72,10 +72,19 @@ class _RWKV7ReplicaBase(MegatronModule):
                         merge_delta(child.delta_weight(), torch.Tensor.add_)
                     setattr(module, name, base)
 
-    def _head_loss(self, hidden: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec, load_flash_rwkv2
+    def _head_spec(self) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, bool] | None:
+        from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec
 
-        spec = flash_rwkv2_linear_spec(self.hf.lm_head)
+        head = self.hf.lm_head
+        if getattr(head, "_merge_on_forward", False):
+            return None  # The adapter waits for its own buckets on a cache miss.
+        ensure_params_ready(head.parameters())
+        return flash_rwkv2_linear_spec(head)
+
+    def _head_loss(self, hidden: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+
+        spec = self._head_spec()
         if spec is None:
             logits = self.hf.lm_head(hidden.to(self.hf.model.norm.weight.dtype)).float()
             return F.cross_entropy(logits.transpose(1, 2), labels, ignore_index=-100, reduction="none")

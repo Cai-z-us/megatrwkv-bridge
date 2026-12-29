@@ -28,6 +28,7 @@ pytest.importorskip("transformers.models.rwkv7s", reason="Requires transformers-
 
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import Float16Module
+from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
 from transformers import Rwkv7sConfig, Rwkv7sForCausalLM
 
 from megatron.bridge import AutoBridge
@@ -992,6 +993,153 @@ def test_chunked_lm_head_skips_autodeco_and_preserves_sapo_projection(hf_config:
 
         with torch.no_grad():
             torch.testing.assert_close(model(tokens, head_chunk_fn=select_view), model(tokens)[:, :, :2])
+
+
+def _defer_bucket(*params: torch.Tensor) -> Mock:
+    # A flat buffer write bypasses _version. Post-gather processing may also bump it.
+    @torch.no_grad()
+    def publish() -> None:
+        for i, param in enumerate(params):
+            (param.data if i == 0 else param).fill_(0.125 * (i + 1))
+
+    callback = Mock(side_effect=publish)
+    for param in params:
+        setattr(param, PARAM_READY_CALLBACK_ATTR, callback)
+    return callback
+
+
+@torch.no_grad()
+def test_weight_only_cache_waits_for_mcore_param_gather(hf_config: Rwkv7sConfig) -> None:
+    model = RWKV7SModel(
+        replace(_native_bf16_config(hf_config), low_precision_mode="fp8", expert_weight_only=True), None
+    )
+    RWKV7SLoRA(dim=4, alpha=4, expert_dim=4, expert_alpha=4)(model)
+    layer = model.hf.model.layers[0]
+    dense, bank = layer.linear_attn.r_proj, layer.mlp.experts
+    x = torch.eye(hf_config.hidden_size, dtype=torch.bfloat16)
+    with patch(
+        "transformers.integrations.flash_rwkv2.load_flash_rwkv2",
+        return_value=SimpleNamespace(pretrain_tmix_projection_bf16=F.linear),
+    ):
+        old = dense(x)
+        bank._weight_only_pack("up", bank.up_proj, bank.up_lora)
+        model.update_router_bias()
+        dense_bucket = _defer_bucket(dense.lora_A["default"].weight, dense.lora_B["default"].weight)
+        expert_bucket = _defer_bucket(bank.up_lora.lora_A, bank.up_lora.lora_B)
+        actual = dense(x)
+        expert_bucket.assert_not_called()
+        torch.testing.assert_close(actual, (old.float() + 0.125).bfloat16(), atol=0, rtol=0)
+        packed = bank._weight_only_pack("up", bank.up_proj, bank.up_lora)
+        expected = modeling._pack_weight_only_experts((bank.up_proj.float() + 0.125).bfloat16(), "fp8")
+        torch.testing.assert_close(packed[0].view(torch.uint8), expected[0].view(torch.uint8), atol=0, rtol=0)
+        torch.testing.assert_close(packed[2], expected[2], atol=0, rtol=0)
+        torch.testing.assert_close(dense(x), actual, atol=0, rtol=0)
+        assert bank._weight_only_pack("up", bank.up_proj, bank.up_lora) is packed
+        dense_bucket.assert_called_once()
+        expert_bucket.assert_called_once()
+
+
+@torch.no_grad()
+def test_weight_only_fused_reads_wait_for_mcore_buckets(hf_config: Rwkv7sConfig) -> None:
+    model = RWKV7SModel(replace(RWKV7SBridge().hf_config_to_model_config(hf_config), expert_weight_only=True), None)
+    backbone = model.hf.model
+    layer = backbone.layers[-1]
+    _defer_bucket(backbone.embedding_norm.weight)
+    _defer_bucket(layer.input_layernorm.weight, layer.linear_attn.g_norm.weight)
+    _defer_bucket(layer.mlp.rosa_proj.weight)
+    final = _defer_bucket(backbone.norm.weight)
+    head = _defer_bucket(model.hf.lm_head.weight)
+
+    def fused_layer(x: torch.Tensor) -> torch.Tensor:
+        final.assert_not_called()
+        output: torch.Tensor = layer.mlp(x * layer.input_layernorm.weight * layer.linear_attn.g_norm.weight)
+        return output
+
+    def fused_backbone(**kwargs: object) -> SimpleNamespace:
+        x = layer(backbone.embedding_norm.weight.expand(1, 2, -1))
+        head.assert_not_called()
+        return SimpleNamespace(last_hidden_state=x * backbone.norm.weight)
+
+    with (
+        patch.object(backbone, "forward", side_effect=fused_backbone),
+        patch.object(layer, "forward", side_effect=fused_layer),
+        patch.object(layer.mlp, "forward", side_effect=lambda x: x * layer.mlp.rosa_proj.weight[:, 0]),
+        patch("transformers.models.rwkv7s.modeling_rwkv7s.load_flash_rwkv2") as flash,
+    ):
+        flash.return_value.pretrain_head_linear_bf16.side_effect = lambda x, w, **kwargs: F.linear(
+            x.float(), w.float()
+        )
+        logits = model(torch.arange(2).view(1, 2))
+    torch.testing.assert_close(
+        logits, torch.full_like(logits, 0.125**5 * 0.25 * hf_config.hidden_size), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("operation", ["export", "merge"])
+@torch.no_grad()
+def test_weight_only_export_waits_for_mcore_param_gather(hf_config: Rwkv7sConfig, operation: str) -> None:
+    from megatron.bridge.training.model_load_save import temporary_distributed_context
+
+    bridge = AutoBridge.from_hf_config(hf_config)
+    model = RWKV7SModel(replace(bridge.get_model_config(), expert_weight_only=True), None)
+    RWKV7SLoRA(dim=4, alpha=4, expert_dim=4, expert_alpha=4, train_router=True)(model)
+    layer = model.hf.model.layers[0]
+    dense, bank = layer.linear_attn.r_proj, layer.mlp.experts
+    expected_dense = (dense.weight.float() + 0.125).bfloat16()
+    expected_expert = (bank.up_proj.float() + 0.125).bfloat16()
+    _defer_bucket(dense.lora_A["default"].weight, dense.lora_B["default"].weight)
+    _defer_bucket(bank.up_lora.lora_A, bank.up_lora.lora_B)
+    if operation == "export":
+        _defer_bucket(layer.mlp.gate.weight)
+        with temporary_distributed_context():
+            exported = dict(bridge.export_hf_weights([model], show_progress=False))
+        torch.testing.assert_close(
+            exported["model.layers.0.mlp.gate.weight"], torch.full_like(layer.mlp.gate.weight, 0.125)
+        )
+        actual_dense = exported["model.layers.0.linear_attn.r_proj.weight"]
+        actual_expert = exported["model.layers.0.mlp.experts.up_proj"]
+    else:
+        model.merge_lora()
+        actual_dense, actual_expert = layer.linear_attn.r_proj.weight, bank.up_proj
+    torch.testing.assert_close(actual_dense, expected_dense, atol=0, rtol=0)
+    torch.testing.assert_close(actual_expert, expected_expert, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("operation", ["refresh", "cpu", "to", "load"])
+@torch.no_grad()
+def test_weight_only_cache_release_before_offload(hf_config: Rwkv7sConfig, operation: str) -> None:
+    model = RWKV7SModel(
+        replace(_native_bf16_config(hf_config), low_precision_mode="fp8", expert_weight_only=True), None
+    )
+    RWKV7SLoRA(dim=4, target_modules=["r_proj"])(model)
+    _fill_lora_b(model)
+    layer = model.hf.model.layers[0]
+    dense, bank = layer.linear_attn.r_proj, layer.mlp.experts
+    x = torch.randn(2, hf_config.hidden_size, dtype=torch.bfloat16)
+    with patch(
+        "transformers.integrations.flash_rwkv2.load_flash_rwkv2",
+        return_value=SimpleNamespace(pretrain_tmix_projection_bf16=F.linear),
+    ):
+        expected = dense(x)
+        merged = weakref.ref(dense._merged_weight_cache[1])
+        codes = weakref.ref(bank._weight_only_pack("up", bank.up_proj, None)[0])
+        model.update_router_bias(apply_update=False)
+        assert merged() is not None and codes() is not None
+        state = model.state_dict()
+        if operation == "refresh":
+            model.refresh_cache()
+        elif operation == "cpu":
+            model.cpu()
+        elif operation == "to":
+            model.to(device="meta")
+        else:
+            model.load_state_dict(state)
+        assert merged() is None and codes() is None
+        if operation == "to":
+            model.load_state_dict(state, assign=True)
+        torch.testing.assert_close(dense(x), expected, rtol=0, atol=0)
+        packed = bank._weight_only_pack("up", bank.up_proj, None)
+        assert packed is bank._weight_only_pack("up", bank.up_proj, None)
 
 
 @pytest.mark.parametrize("use_nora", [False, True])
