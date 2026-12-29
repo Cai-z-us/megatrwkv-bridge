@@ -33,14 +33,27 @@ The HF config must specify `model_type="rwkv7s"` and
 - `model.loop_gate`, `model.layers.*.mlp.gate.weight`, and persistent buffer
   `model.layers.*.mlp.gate.e_score_correction_bias` are explicitly marked with
   `mark_keep_in_fp32` so they stay in FP32 even under `Float16Module`.
-- Full-parameter, LoRA, and NoRA training default to Transformer Engine `nvfp4_mixed`.
-  Routed expert up projections use NVFP4 in interior layers and FP8 in the
-  first and last layers. TimeMix projections, shared expert projections,
-  and routed expert down projections use FP8 throughout.
+- Full-parameter, LoRA, and NoRA training default to `nvfp4_mixed`.
+  Both routed expert projections use NVFP4 in interior layers and FP8 in
+  the first and last `low_precision_edge_layers` layers. Transformer Engine
+  and FlashInfer follow the same layer policy. TimeMix r/k/v/o and shared
+  expert projections use FP8 throughout.
 - LoRA and NoRA keep the base projections and routed experts frozen and train
   the adapters in BF16. Pass `--low-precision-mode fp8` for FP8 base projections
   throughout, or `--low-precision-mode bf16` for native BF16 projections.
   Pass `--low-precision-mode bf16 --use-te-projections` for TE with BF16 compute.
+
+## Fused head metrics
+
+Set `model.head_metrics_eos_id` to the EOS token ID before a labeled forward
+to collect sums over `labels != -100`. The model uses an extra no-grad head
+projection in chunks and keeps the original fused loss for backward.
+Each forward replaces `model.head_metrics`. The dictionary contains
+`nll_sum`, `correct_sum`, `entropy_sum` (in nats), `confidence_sum` (top-1
+probability), `tokens_sum`, `eos_correct_sum` and `eos_tokens_sum` as scalar
+tensors on the model device. Sum across data-parallel ranks before dividing
+by the respective token counts. Set `head_metrics_eos_id` back to `None`
+to disable collection.
 
 ## Smoke test and training
 

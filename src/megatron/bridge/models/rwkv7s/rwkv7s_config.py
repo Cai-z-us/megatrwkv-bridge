@@ -40,13 +40,13 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     use_te_projections: bool = True
     """Use Transformer Engine for TimeMix r/k/v/o and shared and routed expert projections."""
     low_precision_mode: RWKV7SLowPrecisionMode = "nvfp4_mixed"
-    """Use BF16 masters. Mixed NVFP4 targets interior routed up projections only."""
+    """Use BF16 masters. Mixed mode uses NVFP4 for both interior routed expert projections and FP8 elsewhere."""
     low_precision_edge_layers: int = 1
     """Keep this many layers at each end in FP8 in nvfp4_mixed mode."""
     use_flashinfer_grouped_experts: bool | None = None
     """Automatically select FlashInfer grouped NVFP4 on SM12x when unset."""
     prepack_frozen_weights: bool = False
-    """Keep execution copies of frozen NVFP4 projections for forward and dgrad."""
+    """Keep execution copies of frozen FlashInfer projections for forward and dgrad."""
     shard_frozen_bf16_master: bool = False
     """Partition frozen master rows across DP ranks, including expert banks at EP=1."""
     checkpoint_strategy: Literal["all", "selective", "none"] = "all"

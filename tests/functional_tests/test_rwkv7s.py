@@ -181,10 +181,21 @@ def test_rwkv7s_parity_and_lora_step(two_round, use_nora, checkpoint_strategy):
     mask[:, ::2] = 0
     mask[:, -1] = 0
 
+    model.head_metrics_eos_id = 0
+    model.head_chunk_size = 16
     losses = model(input_ids=tokens, labels=labels, loss_mask=mask)
     reference_logits = reference(input_ids=tokens, use_cache=False).logits.float()
     expected_losses = F.cross_entropy(reference_logits.transpose(1, 2), labels, reduction="none")
     torch.testing.assert_close(losses, expected_losses, rtol=1e-5, atol=1e-5)
+    with torch.no_grad():
+        valid_logits = reference_logits[labels != -100]
+        log_probs = valid_logits.log_softmax(-1)
+        top, prediction = log_probs.max(-1)
+        metrics = model.head_metrics
+        torch.testing.assert_close(metrics["nll_sum"], expected_losses.sum())
+        torch.testing.assert_close(metrics["correct_sum"], (prediction == labels[labels != -100]).sum())
+        torch.testing.assert_close(metrics["entropy_sum"], -(log_probs.exp() * log_probs).sum())
+        torch.testing.assert_close(metrics["confidence_sum"], top.exp().sum())
     assert losses[0, -1] == 0
     total, count, _ = masked_next_token_loss(mask, losses, check_for_nan_in_loss=False)
     assert count == mask.sum()
@@ -307,6 +318,7 @@ def test_rwkv7s_te_low_precision_optimizer_and_hf_roundtrip(tmp_path, mode):
             layer.mlp.gate.e_score_correction_bias.copy_(torch.tensor([2, 2, 0, 0], device="cuda"))
 
     cfg = bridge.get_model_config()
+    cfg.use_flashinfer_grouped_experts = False
     if mode == "fp8":
         cfg.low_precision_mode = mode
     assert cfg.low_precision_mode == mode
@@ -326,7 +338,8 @@ def test_rwkv7s_te_low_precision_optimizer_and_hf_roundtrip(tmp_path, mode):
     for i, layer in enumerate(model.hf.model.layers):
         experts = layer.mlp.experts
         expect_nvfp4 = mode == "nvfp4_mixed" and 0 < i < config.num_hidden_layers - 1
-        assert experts.up_proj.fp8_meta["recipe"].nvfp4() == expect_nvfp4
+        for projection in (experts.up_proj, experts.down_proj):
+            assert projection.fp8 and projection.fp8_meta["recipe"].nvfp4() == expect_nvfp4
         fp8_projections = (
             layer.linear_attn.r_proj,
             layer.linear_attn.k_proj,
@@ -334,11 +347,10 @@ def test_rwkv7s_te_low_precision_optimizer_and_hf_roundtrip(tmp_path, mode):
             layer.linear_attn.o_proj,
             layer.mlp.shared_experts.up_proj,
             layer.mlp.shared_experts.down_proj,
-            experts.down_proj,
         )
         assert all(projection.fp8 and not projection.fp8_meta["recipe"].nvfp4() for projection in fp8_projections)
         for param in (
-            *(projection.weight for projection in fp8_projections[:-1]),
+            *(projection.weight for projection in fp8_projections),
             experts.up_proj.weight0,
             experts.down_proj.weight0,
             layer.mlp.gate.weight,
@@ -392,7 +404,12 @@ def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
     torch.manual_seed(2026)
     hf_config = _tiny_rwkv7s_config(two_round=True)
     bridge = AutoBridge.from_hf_config(hf_config)
-    cfg = replace(bridge.get_model_config(), low_precision_mode=mode, checkpoint_layers=True)
+    cfg = replace(
+        bridge.get_model_config(),
+        low_precision_mode=mode,
+        checkpoint_layers=True,
+        use_flashinfer_grouped_experts=False,
+    )
     model = RWKV7SModel(cfg, pg_collection=None).cuda().train()
     _perturb_zero_init_weights(model, loop_gate_value=0.125)
     peft = RWKV7SLoRA(dim=8, alpha=16, use_nora=use_nora)
@@ -419,8 +436,8 @@ def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
                 assert isinstance(base, _TERwkv7sLinear) and base.fp8
                 assert not base.fp8_meta["recipe"].nvfp4()
         experts = layer.mlp.experts
-        assert experts.up_proj.fp8 and experts.down_proj.fp8
-        assert experts.up_proj.fp8_meta["recipe"].nvfp4() == (mode == "nvfp4_mixed" and i in (1, 2))
+        for projection in (experts.up_proj, experts.down_proj):
+            assert projection.fp8 and projection.fp8_meta["recipe"].nvfp4() == (mode == "nvfp4_mixed" and i in (1, 2))
 
     with temporary_distributed_context():
         base = dict(bridge.export_hf_weights([model], cpu=True, merge_adapter_weights=False, show_progress=False))
@@ -457,7 +474,56 @@ def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
             torch.testing.assert_close(weight, unwrapped[name], rtol=0, atol=0)
 
 
-def _require_te_precision(mode):
+def test_rwkv7s_flashinfer_mixed_expert_lora() -> None:
+    if torch.cuda.get_device_capability() < (12, 0):
+        pytest.skip("Requires SM120+")
+    pytest.importorskip("flashinfer")
+    _require_te_precision("fp8")
+    torch.manual_seed(2026)
+    config = _tiny_rwkv7s_config(two_round=True)
+    config.moe_intermediate_size = 128
+    cfg = replace(
+        RWKV7SBridge().hf_config_to_model_config(config),
+        use_flashinfer_grouped_experts=True,
+        prepack_frozen_weights=True,
+        checkpoint_layers=True,
+    )
+    model = RWKV7SModel(cfg, None).cuda().train()
+    _perturb_zero_init_weights(model, loop_gate_value=0.125)
+    banks = [layer.mlp.experts for layer in model.hf.model.layers]
+    with torch.no_grad():
+        for bank in banks:
+            bank.down_proj.normal_(std=0.02)
+    tokens = torch.randint(config.vocab_size, (1, 19), device="cuda")
+    labels = tokens.roll(-1, dims=1)
+    losses = model(tokens, labels=labels)
+    losses.mean().backward()
+    for bank in banks:
+        for weight in (bank.up_proj, bank.down_proj):
+            assert weight.grad.isfinite().all() and weight.grad.count_nonzero()
+    model.zero_grad(set_to_none=True)
+    RWKV7SLoRA(dim=8, expert_dim=8, use_nora=True)(model)
+    cached = model(tokens, labels=labels)
+    torch.testing.assert_close(cached, losses)
+    cached.mean().backward()
+    for i, bank in enumerate(banks):
+        for name in ("up", "down"):
+            assert getattr(bank, f"{name}_proj").grad is None
+            grad = getattr(bank, f"{name}_lora").lora_B.grad
+            assert grad.isfinite().all() and grad.count_nonzero()
+            assert getattr(bank, f"{name}_fp8" if i in (0, 3) else f"{name}_fp4") is not None
+
+    # The Megatron refit path copies into masters in-place before refreshing module caches.
+    with torch.no_grad():
+        for bank in banks:
+            bank.down_proj.zero_()
+    model.refresh_cache()
+    for bank in banks:
+        rows = torch.ones(1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        assert not bank._run_local(rows, torch.zeros(1, device="cuda", dtype=torch.long)).count_nonzero()
+
+
+def _require_te_precision(mode: str) -> None:
     te = pytest.importorskip("transformer_engine.pytorch")
     if mode == "nvfp4_mixed" and not te.is_nvfp4_available():
         pytest.skip("Requires a GPU with TE NVFP4 support")
@@ -506,6 +572,7 @@ def _expert_parallel_worker(rank, tmp_path, mode, backend):
             router_bias_update_rate=0.01,
         )
         cfg.model.checkpoint_layers = True
+        cfg.model.use_flashinfer_grouped_experts = False
         cfg.model.perform_initialization = False
         model = RWKV7SModelBuilder(cfg.model).build_model(pg).train()
         bridge.load_hf_weights([model])

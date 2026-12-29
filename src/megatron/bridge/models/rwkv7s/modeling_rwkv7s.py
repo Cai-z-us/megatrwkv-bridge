@@ -972,15 +972,15 @@ def _can_pack(weight: torch.Tensor, *, out_features: int | None = None) -> bool:
     )
 
 
-def _nvfp4_alpha(x: torch.Tensor) -> torch.Tensor:
+def _matrix_amax(x: torch.Tensor) -> torch.Tensor:
     # Reduce all activation rows together, or one matrix per expert in a weight bank.
     low, high = torch.aminmax(x.flatten(1), dim=1) if x.ndim == 3 else torch.aminmax(x)
-    return torch.maximum(-low, high).float().clamp_min_(1e-12).view(-1) / (448 * 6)
+    return torch.maximum(-low, high).float().clamp_min_(1e-12).view(-1)
 
 
 def _quantize_nvfp4_activations(x: torch.Tensor, *, swizzled: bool = True) -> _NVFP4:
     x = x.contiguous()
-    alpha = _nvfp4_alpha(x)
+    alpha = _matrix_amax(x) / (448 * 6)
     fp4, sf = _flashinfer_op("fp4_quantize")(x, alpha.reciprocal(), sf_vec_size=16, is_sf_swizzled_layout=swizzled)
     return fp4.view(torch.uint8), sf.view(torch.uint8), alpha
 
@@ -1159,7 +1159,7 @@ def _pack_expert_weights(weight: torch.Tensor, group: dist.ProcessGroup | None) 
     quantize = _flashinfer_op("scaled_fp4_grouped_quantize")
     if quantize is not None:
         weight = weight.contiguous()
-        alpha = _nvfp4_alpha(weight)
+        alpha = _matrix_amax(weight) / (448 * 6)
         lengths = torch.full((e,), n, dtype=torch.int32, device=weight.device)
         q, sf = quantize(weight, lengths, alpha.reciprocal())
         # Undo the masked GEMM views to expose the underlying [E,N,K/2] and
@@ -1245,6 +1245,48 @@ class _PrepackedNVFP4GroupedFn(torch.autograd.Function):
         return dx, dw, None, None, None, None, None
 
 
+def _quantize_expert_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    scale = _matrix_amax(x) / 448
+    divisor = scale.view(-1, 1, 1) if x.ndim == 3 else scale
+    return (x / divisor).to(torch.float8_e4m3fn), scale
+
+
+def _grouped_fp8_mm(
+    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, indptr: torch.Tensor, expert_ids: torch.Tensor
+) -> torch.Tensor:
+    if not x.size(0):
+        return x.new_empty((0, weight.size(1)))
+    q, x_scale = _quantize_expert_fp8(x.contiguous())
+    # cuDNN accepts only a scalar alpha. Apply the per-expert weight scales before rounding the output.
+    out: torch.Tensor = _flashinfer_op("grouped_mm_fp8")(q, weight, indptr, out_dtype=torch.float32)
+    return out.mul_((scale.index_select(0, expert_ids) * x_scale).unsqueeze(1)).to(x.dtype)
+
+
+class _GroupedFP8Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        scale: torch.Tensor | None,
+        indptr: torch.Tensor,
+        expert_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        saved_x = x if weight.requires_grad else None
+        if scale is None:
+            weight, scale = _quantize_expert_fp8(weight)
+        ctx.save_for_backward(saved_x, weight, scale, indptr, expert_ids)
+        return _grouped_fp8_mm(x, weight, scale, indptr, expert_ids)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad
+
+        x, weight, scale, indptr, expert_ids = ctx.saved_tensors
+        dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
+        return _grouped_fp8_mm(grad, weight.mT, scale, indptr, expert_ids), dw, None, None, None
+
+
 class _GroupedBF16Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor, indptr: torch.Tensor) -> torch.Tensor:
@@ -1296,6 +1338,8 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
         )
         for name in ("up", "down"):
             self.register_buffer(f"{name}_bf16", None, persistent=False)
+            self.register_buffer(f"{name}_fp8", None, persistent=False)
+            self.register_buffer(f"{name}_fp8_scale", None, persistent=False)
 
     def _uses_nvfp4(self, name: str) -> bool:
         return (
@@ -1306,7 +1350,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
 
     @torch.no_grad()
     def refresh_nvfp4_cache(self, projection: str | None = None) -> None:
-        """Gather compact local packs, retaining BF16 execution copies for mixed layers."""
+        """Gather frozen execution weights after loading or merging the local master shard."""
         if not self.prepack_frozen_weights:
             return
         for name in ("up", "down") if projection is None else (projection,):
@@ -1316,7 +1360,16 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             if self._uses_nvfp4(name):
                 _store_nvfp4(self, name, _pack_expert_weights(weight, self.master_group))
                 _store_nvfp4(self, f"{name}_t", _pack_expert_weights(weight.mT, self.master_group))
-            elif self.master_group is not None and _sm120(weight.device):
+            elif getattr(self, f"{name}_precision") == "fp8":
+                # Byte storage preserves FP8 through Float16Module casts and DP collectives.
+                q, scale = _quantize_expert_fp8(weight)
+                setattr(self, f"{name}_fp8", _gather_master_rows(q.view(torch.uint8), self.master_group))
+                setattr(self, f"{name}_fp8_scale", mark_keep_in_fp32(_gather_master_rows(scale, self.master_group)))
+            elif (
+                getattr(self, f"{name}_precision") == "bf16"
+                and self.master_group is not None
+                and _sm120(weight.device)
+            ):
                 setattr(self, f"{name}_bf16", _gather_master_rows(weight, self.master_group))
 
     @torch.no_grad()
@@ -1329,13 +1382,12 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
         self.refresh_nvfp4_cache(name)
 
     def _run_local(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
-        if (
-            not _sm120(routed.device)
-            or routed.dtype != torch.bfloat16
-            or triton is None
-            or _flashinfer_op("grouped_mm_bf16") is None
-        ):
-            return super()._run_local(routed, expert_ids)
+        supported = _sm120(routed.device) and routed.dtype == torch.bfloat16 and triton is not None
+        if self.up_precision == self.down_precision == "bf16":
+            if not supported or _flashinfer_op("grouped_mm_bf16") is None:
+                return super()._run_local(routed, expert_ids)
+        elif not supported:
+            raise RuntimeError("RWKV7S FlashInfer low-precision experts require SM120+, BF16 inputs and Triton.")
 
         indptr = _expert_offsets(expert_ids, self.local_num_experts)
         layout = None
@@ -1343,7 +1395,12 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
         def project(name: str, x: torch.Tensor) -> torch.Tensor:
             nonlocal layout
             weight = getattr(self, f"{name}_proj")
-            if self._uses_nvfp4(name):
+            precision = getattr(self, f"{name}_precision")
+            if precision in ("nvfp4_mixed", "nvfp4_all"):
+                if not self._uses_nvfp4(name):
+                    raise RuntimeError(
+                        f"FlashInfer NVFP4 is unavailable for RWKV7S {name}_proj {tuple(weight.shape)}."
+                    )
                 if layout is None:
                     layout = _grouped_layout(expert_ids, indptr)
                 if self.prepack_frozen_weights and not weight.requires_grad:
@@ -1353,6 +1410,16 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                 else:
                     w, wt = weight, None
                 out: torch.Tensor = _PrepackedNVFP4GroupedFn.apply(x, w, wt, indptr, *layout)
+            elif precision == "fp8":
+                if _flashinfer_op("grouped_mm_fp8") is None:
+                    raise RuntimeError("RWKV7S FP8 experts require FlashInfer grouped_mm_fp8.")
+                scale = None
+                if self.prepack_frozen_weights and not weight.requires_grad:
+                    if getattr(self, f"{name}_fp8") is None:
+                        self.refresh_nvfp4_cache(name)
+                    weight = getattr(self, f"{name}_fp8").view(torch.float8_e4m3fn)
+                    scale = getattr(self, f"{name}_fp8_scale")
+                out = _GroupedFP8Fn.apply(x, weight, scale, indptr, expert_ids)
             else:
                 if self.master_group is not None:
                     if getattr(self, f"{name}_bf16") is None:
@@ -1466,11 +1533,12 @@ def _replace_with_te_projections(
 ) -> None:
     """Select local projection backends while retaining a common EP transport."""
     precision = model_config.low_precision_mode
-    # In mixed mode only the interior routed up projections use NVFP4.
     dense_precision: RWKV7SLowPrecisionMode = "fp8" if precision == "nvfp4_mixed" else precision
     copy_weights = model_config.perform_initialization
     use_flashinfer = model_config.resolved_use_flashinfer_grouped_experts()
     use_te = model_config.use_te_projections and _TELinearBase is not torch.nn.Module
+    if dense_precision == "fp8" and not use_te:
+        raise ImportError("RWKV7S FP8 dense projections require Transformer Engine.")
     transport = dict(
         ep_group=ep_group,
         ep_all_to_all_fp8=model_config.resolved_ep_all_to_all_fp8(),
@@ -1519,10 +1587,11 @@ def _replace_with_te_projections(
             layer.mlp.experts = _NativeRwkv7sExperts(layer.mlp.experts, **transport)
             continue
         backend = _FlashInferNVFP4Experts if use_flashinfer else _TERwkv7sExperts
+        expert_precision = precision if edge <= i < len(layers) - edge else dense_precision
         layer.mlp.experts = backend(
             layer.mlp.experts,
-            up_precision=precision if edge <= i < len(layers) - edge else dense_precision,
-            down_precision=dense_precision,
+            up_precision=expert_precision,
+            down_precision=expert_precision,
             **transport,
             **(master_options if use_flashinfer else {"copy_weights": copy_weights}),
         )
@@ -1703,6 +1772,8 @@ class RWKV7SModel(_RWKV7ReplicaBase):
 
         self.router_bias_update_rate = model_config.router_bias_update_rate
         self._router_expert_counts: list[torch.Tensor | None] = [None] * len(self.hf.model.layers)
+        self.head_metrics_eos_id: int | None = None
+        self.head_metrics: dict[str, torch.Tensor] = {}
 
         self.wkv_checkpoint_interval = model_config.wkv_checkpoint_interval
         self._checkpoint_layers = model_config.checkpoint_strategy == "all" and model_config.checkpoint_layers
@@ -1736,6 +1807,12 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         if group is None and mpu.is_initialized():
             group = mpu.get_data_parallel_group()
         return group
+
+    def refresh_cache(self) -> None:
+        """Repack frozen projections after in-place HF import or Megatron weight refit."""
+        for module in self.hf.modules():
+            if isinstance(module, (_FlashInferNVFP4Linear, _FlashInferNVFP4Experts)):
+                module.refresh_nvfp4_cache()
 
     def sharded_state_dict(
         self,
@@ -1879,6 +1956,57 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             layer.mlp.gate.e_score_correction_bias.add_(self.router_bias_update_rate * violation.sign())
             self._router_expert_counts[idx] = None
 
+    def _head_loss(self, hidden: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        losses: torch.Tensor = super()._head_loss(hidden, labels)
+        if self.head_metrics_eos_id is not None and not _RECOMPUTING.get():
+            self._accumulate_head_metrics(hidden, labels, losses, self.head_metrics_eos_id)
+        return losses
+
+    @torch.no_grad()
+    def _accumulate_head_metrics(
+        self, hidden: torch.Tensor, labels: torch.Tensor, losses: torch.Tensor, eos_id: int
+    ) -> None:
+        from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec, load_flash_rwkv2
+
+        spec = flash_rwkv2_linear_spec(self.hf.lm_head)
+        if spec is None:
+            raise ValueError("RWKV7S head metrics require a FlashRWKV2-compatible LM head.")
+        weight, a, b, scale, nora = spec
+        flash = load_flash_rwkv2()
+        targets = labels.reshape(-1)
+        valid = targets != -100
+        eos = valid & (targets == eos_id)
+        totals = {
+            "nll_sum": losses.reshape(-1).masked_fill(~valid, 0).sum(),
+            "tokens_sum": valid.sum(),
+            "eos_tokens_sum": eos.sum(),
+            "correct_sum": targets.new_zeros((), dtype=torch.long),
+            "eos_correct_sum": targets.new_zeros((), dtype=torch.long),
+            "entropy_sum": losses.new_zeros((), dtype=torch.float32),
+            "confidence_sum": losses.new_zeros((), dtype=torch.float32),
+        }
+        # Bound the FP32 vocabulary workspace even when the loss has chunking disabled.
+        chunk_rows = self.head_chunk_size or 128
+        rows = hidden.reshape(-1, hidden.size(-1))
+        for start in range(0, targets.numel(), chunk_rows):
+            band = slice(start, start + chunk_rows)
+            log_probs = flash.pretrain_head_linear_bf16(
+                rows[band].contiguous(), weight, lora_a=a, lora_b=b, lora_scale=scale, use_nora=nora
+            ).log_softmax(-1)
+            top, predicted = log_probs.max(-1)
+            correct = predicted == targets[band]
+            entropy = -log_probs.exp().mul_(log_probs).sum(-1)
+            totals["correct_sum"] += correct.sum()
+            totals["eos_correct_sum"] += (correct & eos[band]).sum()
+            totals["entropy_sum"] += entropy.masked_fill_(~valid[band], 0).sum()
+            totals["confidence_sum"] += top.exp().masked_fill_(~valid[band], 0).sum()
+            del log_probs
+        if not self.head_metrics:
+            self.head_metrics = totals
+        else:
+            for key, value in totals.items():
+                self.head_metrics[key] += value
+
     def forward(
         self,
         input_ids: torch.Tensor | None = None,
@@ -1893,6 +2021,8 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         rosa_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return batch-major logits or unreduced, already-aligned token losses."""
+        if self.head_metrics and not _RECOMPUTING.get():
+            self.head_metrics = {}
         if padding_mask is not None:
             raise ValueError("RWKV7S does not support padded sequence masks.")
         cu_seq_lens_q = None

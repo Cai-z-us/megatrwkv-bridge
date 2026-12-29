@@ -497,6 +497,24 @@ def _check_dp_frozen_masters(group, singleton, hf_config):
             maxima = torch.stack([shard.abs().float().amax() for shard in matrix.chunk(group.size())])
             torch.testing.assert_close(alpha, maxima.repeat_interleave(weight.size(0) // group.size()))
 
+    # FP8 edge layers keep the same sharded BF16 masters as the interior NVFP4 banks.
+    edge = _FlashInferNVFP4Experts(
+        full.hf.model.layers[0].mlp.experts,
+        up_precision="fp8",
+        down_precision="fp8",
+        shard_frozen_bf16_master=True,
+        dp_group=group,
+    )
+    edge.load_state_dict(
+        {f"{name}_proj": expected[f"model.layers.0.mlp.experts.{name}_proj"] for name in ("up", "down")}
+    )
+    for name in ("up", "down"):
+        weight = expected[f"model.layers.0.mlp.experts.{name}_proj"].float()
+        scale = weight.abs().amax((1, 2)) / 448
+        codes = (weight / scale[:, None, None]).to(torch.float8_e4m3fn).view(torch.uint8)
+        torch.testing.assert_close(getattr(edge, f"{name}_fp8"), codes)
+        torch.testing.assert_close(getattr(edge, f"{name}_fp8_scale"), scale)
+
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo for CPU expert parallelism")
 def test_expert_parallel_collectives_and_feed_forward(hf_config, tmp_path):
@@ -800,6 +818,73 @@ def test_labels_are_not_shifted_twice(hf_config, chunk_size):
     assert hidden.grad[0, -1].count_nonzero() == 0
 
 
+@pytest.mark.parametrize("infctx_chunk_size", [0, 4])
+def test_chunked_head_metrics(hf_config: Rwkv7sConfig, infctx_chunk_size: int) -> None:
+    cfg = replace(
+        _native_bf16_config(hf_config), head_chunk_size=2, infctx_chunk_size=infctx_chunk_size, checkpoint_infctx=True
+    )
+    model = RWKV7SModel(cfg, None)
+    tokens = torch.arange(7).unsqueeze(0)
+    labels = torch.tensor([[0, 0, 2, -100, 1, 5, -100]])
+    hidden = torch.eye(7, hf_config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    weight = model.hf.lm_head.weight
+    with torch.no_grad():
+        weight.zero_()
+        weight.diagonal()[:7].copy_(torch.arange(1, 8))
+
+    def backbone(input_ids: torch.Tensor, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(last_hidden_state=hidden[input_ids])
+
+    def head_ce(x: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, **kwargs: object) -> torch.Tensor:
+        logits = F.linear(x.float(), weight.float())
+        return F.cross_entropy(logits.transpose(1, 2), targets, reduction="none")
+
+    def head_linear(x: torch.Tensor, weight: torch.Tensor, **kwargs: object) -> torch.Tensor:
+        assert not torch.is_grad_enabled()
+        assert x.ndim == 2 and x.size(0) <= cfg.head_chunk_size
+        return F.linear(x.float(), weight.float())
+
+    with (
+        patch.object(model.hf.model, "forward", side_effect=backbone),
+        patch("transformers.integrations.flash_rwkv2.load_flash_rwkv2") as load,
+        torch.utils.checkpoint.set_checkpoint_early_stop(False),
+    ):
+        flash = load.return_value
+        flash.pretrain_head_ce_bf16.side_effect = head_ce
+        project = flash.pretrain_head_linear_bf16
+        project.side_effect = head_linear
+        baseline = model(tokens, labels=labels, rosa_ids=tokens)
+        baseline_grads = torch.autograd.grad(baseline.sum(), (hidden, weight))
+        assert model.head_metrics_eos_id is None and not model.head_metrics
+        project.assert_not_called()
+
+        model.head_metrics_eos_id = 0
+        losses = model(tokens, labels=labels, rosa_ids=tokens)
+        torch.testing.assert_close(losses, baseline)
+        calls = project.call_count
+        torch.testing.assert_close(torch.autograd.grad(losses.sum(), (hidden, weight)), baseline_grads)
+        assert project.call_count == calls > 0
+
+        with torch.no_grad():
+            logits = F.linear(hidden[tokens].float(), weight.float())[labels != -100]
+            log_probs = logits.log_softmax(-1)
+            expected = {
+                "nll_sum": baseline.sum(),
+                "correct_sum": torch.tensor(3),
+                "entropy_sum": -(log_probs.exp() * log_probs).sum(),
+                "confidence_sum": logits.softmax(-1).amax(-1).sum(),
+                "tokens_sum": torch.tensor(5),
+                "eos_correct_sum": torch.tensor(1),
+                "eos_tokens_sum": torch.tensor(2),
+            }
+            torch.testing.assert_close(model.head_metrics, expected)
+            assert all(not value.requires_grad for value in model.head_metrics.values())
+            model(tokens, labels=torch.full_like(labels, -100), rosa_ids=tokens)
+            torch.testing.assert_close(
+                model.head_metrics, {key: torch.zeros_like(value) for key, value in expected.items()}
+            )
+
+
 @pytest.mark.parametrize("use_nora", [False, True])
 def test_lora_fused_spec_and_merge(hf_config, use_nora):
     from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec
@@ -1015,19 +1100,27 @@ def test_sm120_nvfp4_dense(sm120_flashinfer, backend):
     assert module.weight.grad is not None
 
 
-@pytest.mark.parametrize("down_precision", ["nvfp4_all", "fp8"])
-def test_sm120_nvfp4_grouped(sm120_flashinfer, down_precision):
+@pytest.mark.parametrize("precision", ["nvfp4_mixed", "fp8"])
+def test_sm120_nvfp4_grouped(sm120_flashinfer, precision):
     from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
 
     cfg = Rwkv7sConfig(hidden_size=128, moe_intermediate_size=128, num_experts=4, num_experts_per_tok=2)
     bank = Rwkv7sExperts(cfg).to(device="cuda", dtype=torch.bfloat16)
-    experts = _FlashInferNVFP4Experts(bank, down_precision=down_precision).requires_grad_(False)
+    experts = _FlashInferNVFP4Experts(bank, up_precision=precision, down_precision=precision).requires_grad_(False)
     eye = torch.eye(128, device="cuda", dtype=torch.bfloat16)
     up = torch.stack([eye.roll(i * 16, 0) for i in range(4)])
     down = torch.stack([eye.roll(i + 1, 0) for i in range(4)])
     experts.load_state_dict({"up_proj": up, "down_proj": down})
-    assert experts.up_fp4.shape == (4, 128, 64) and experts.up_t_sf.shape == (4, 128, 8)
-    assert (experts.down_fp4 is None) == (down_precision == "fp8")
+    if precision == "fp8":
+        assert experts.up_fp8.shape == experts.down_fp8.shape == up.shape
+        # With a row maximum of one, 0.984375 rounds to 1 in E4M3 and stays distinct in BF16.
+        probe = eye.new_ones(1, 128)
+        probe[0, 0] = 0.984375
+        projected = experts._run_local(probe, torch.zeros(1, dtype=torch.long, device="cuda"))
+        torch.testing.assert_close(projected, torch.ones_like(probe), rtol=0, atol=0)
+    else:
+        assert experts.up_fp4.shape == experts.down_fp4.shape == (4, 128, 64)
+        assert experts.up_t_sf.shape == experts.down_t_sf.shape == (4, 128, 8)
     assert set(experts.state_dict()) == {"up_proj", "down_proj"}
     ids = torch.tensor([0] * 3 + [2] * 131 + [3] * 5, device="cuda")
     # Powers of two keep both quantization stages exact while changing the scale of every block.
@@ -1038,6 +1131,14 @@ def test_sm120_nvfp4_grouped(sm120_flashinfer, down_precision):
     ref = torch.bmm(down[ids], ref).squeeze(2)
     torch.testing.assert_close(result, ref)
     torch.testing.assert_close(torch.autograd.grad(result.sum(), x), torch.autograd.grad(ref.sum(), x))
+    experts.requires_grad_(True)
+    uncached = experts._run_local(x, ids)
+    torch.testing.assert_close(uncached, ref)
+    uncached.sum().backward()
+    for projection in (experts.up_proj, experts.down_proj):
+        assert projection.grad.isfinite().all() and projection.grad.count_nonzero()
+        assert not projection.grad[1].count_nonzero()
+    experts.requires_grad_(False)
     assert experts._run_local(x[:0], ids[:0]).shape == (0, 128)
     routes = torch.tensor([[0, 2], [3, 4], [4, 4]], device="cuda")
     weights = torch.ones(3, 2, device="cuda", requires_grad=True)
@@ -1057,6 +1158,8 @@ def test_sm120_nvfp4_grouped(sm120_flashinfer, down_precision):
     assert not tokens.grad[-1].count_nonzero() and not weights.grad[routes == 4].count_nonzero()
     experts.load_state_dict({"up_proj": -up, "down_proj": down})
     assert not experts._run_local(x, ids).count_nonzero()
+    with patch.object(modeling, "_flashinfer_op", return_value=None), pytest.raises(RuntimeError, match="FlashInfer"):
+        experts._run_local(x, ids)
 
 
 def test_stochastic_bf16_rounding_expected_value_and_seed():
@@ -1381,8 +1484,8 @@ def test_prepacked_projection_precision(hf_config, mode):
                 assert isinstance(projection, _FlashInferNVFP4Linear)
         experts = layer.mlp.experts
         assert isinstance(experts, _FlashInferNVFP4Experts)
-        assert experts.down_precision == ("fp8" if mode == "nvfp4_mixed" else mode)
-        assert experts.up_precision == (mode if i == 1 else experts.down_precision)
+        expected = "fp8" if mode == "nvfp4_mixed" and i != 1 else mode
+        assert experts.up_precision == experts.down_precision == expected
 
 
 @pytest.mark.parametrize("strategy", ["all", "selective", "none"])
