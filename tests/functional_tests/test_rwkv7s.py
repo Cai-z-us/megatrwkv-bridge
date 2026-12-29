@@ -7,6 +7,8 @@ import json
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -239,6 +241,78 @@ def test_rwkv7s_head_chunk_lora_gradients() -> None:
         torch.testing.assert_close(actual, expected)
         actual.mean().backward()
     _assert_gradients_match(reference, model.hf)
+
+
+@pytest.mark.parametrize("use_nora", [False, True])
+def test_rwkv7s_merged_head_logprobs_and_gradients(use_nora: bool) -> None:
+    from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+
+    torch.manual_seed(2026)
+    config = _tiny_rwkv7s_config()
+    config.vocab_size = 65536
+    cfg = replace(_native_bf16_config(config), expert_weight_only=True, head_chunk_size=24)
+    if use_nora:
+        cfg.infctx_chunk_size = 16
+        cfg.checkpoint_infctx = True
+    model = RWKV7SModel(cfg, None).cuda().train()
+    RWKV7SLoRA(dim=8, alpha=16, use_nora=use_nora, target_modules=["lm_head"])(model)
+    head = model.hf.lm_head
+    a, b = head.lora_A["default"].weight, head.lora_B["default"].weight
+    with torch.no_grad():
+        b.normal_(std=0.02)
+
+    tokens = torch.arange(64, device="cuda").view(2, 32)
+    labels = torch.randint(config.vocab_size, tokens.shape, device="cuda")
+    labels[:, ::7] = -100
+    hidden = torch.randn(tokens.numel(), config.hidden_size, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+
+    def backbone(input_ids: torch.Tensor, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(last_hidden_state=hidden[input_ids])
+
+    # Match irwkv's compute_token_logprobs on the unchunked merged projection.
+    logits = head(hidden)
+    targets = labels.flatten()
+    maximum, logsum = load_flash_rwkv2().pretrain_head_logprob_stats(logits)
+    selected = logits.gather(1, targets.clamp_min(0)[:, None]).squeeze(1)
+    expected = ((selected - maximum) - logsum).masked_fill(targets == -100, 0)
+
+    with patch.object(model.hf.model, "forward", side_effect=backbone):
+        losses = model(tokens, labels=labels, rosa_ids=tokens)
+        torch.testing.assert_close(-losses.flatten(), expected, rtol=0, atol=0)
+        dy = torch.randn_like(losses)
+        actual_grads = torch.autograd.grad(losses, (hidden, a, b), dy)
+    reference = F.cross_entropy(logits, targets, reduction="none")
+    expected_grads = torch.autograd.grad(reference, (hidden, a, b), dy.flatten())
+    torch.testing.assert_close(actual_grads, expected_grads)
+    assert not actual_grads[0][targets == -100].count_nonzero()
+
+
+def test_rwkv7s_merged_head_ce_large_chunk() -> None:
+    from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+
+    torch.manual_seed(2026)
+    rows = 65536  # One more row than CUDA grid.y supports.
+    config = _tiny_rwkv7s_config()
+    cfg = replace(_native_bf16_config(config), expert_weight_only=True, head_chunk_size=rows)
+    model = RWKV7SModel(cfg, None).cuda().train()
+    RWKV7SLoRA(dim=8, alpha=16, target_modules=["lm_head"])(model)
+    logits = torch.randn(rows, config.vocab_size, device="cuda", dtype=torch.float32, requires_grad=True)
+    targets = torch.randint(config.vocab_size, (rows,), device="cuda")
+    targets[::7] = -100
+
+    # Give each checkpoint replay private logits and check the gradient before the BF16 projection.
+    losses = model._head_loss(logits.unsqueeze(0), targets.unsqueeze(0), project=torch.clone).flatten()
+    maximum, logsum = load_flash_rwkv2().pretrain_head_logprob_stats(logits)
+    logprobs = (logits.detach() - maximum[:, None]) - logsum[:, None]
+    ignored = targets == -100
+    selected = logprobs.gather(1, targets.clamp_min(0)[:, None]).squeeze(1)
+    torch.testing.assert_close(losses, -selected.masked_fill(ignored, 0), rtol=0, atol=0)
+
+    dy = torch.randn_like(losses)
+    (grad,) = torch.autograd.grad(losses, logits, dy)
+    is_target = torch.arange(config.vocab_size, device="cuda") == targets[:, None]
+    expected = (logprobs.exp() - is_target.float()) * dy[:, None]
+    torch.testing.assert_close(grad, expected.masked_fill(ignored[:, None], 0), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -505,15 +579,17 @@ def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
 
 
 def _cutile_weight_only(
-    x: torch.Tensor, *, ids: torch.Tensor, routes: torch.Tensor, up: torch.Tensor, down: torch.Tensor, fp8: bool
+    x: torch.Tensor, *, ids: torch.Tensor, routes: torch.Tensor, up: torch.Tensor, down: torch.Tensor, precision: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the inference backend on independently packed HF exports."""
     from flashinfer import fp4_quantize
     from flashinfer import fused_moe as moe
 
     def pack(weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if precision == "bf16":
+            return (weight,)
         amax = weight.float().abs().amax(dim=(1, 2)).clamp_min(1e-12)
-        if fp8:
+        if precision == "fp8":
             scale = amax / 448
             q = (weight.float() / scale[:, None, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
             return q, scale
@@ -526,15 +602,21 @@ def _cutile_weight_only(
         return torch.stack(packed), torch.stack(blocks), gs.reciprocal()
 
     experts, intermediate, hidden = up.shape
-    backend = moe.CuTileFp8PerTensorBf16Config() if fp8 else moe.CuTileNvfp4Bf16Config()
+    if precision == "bf16":
+        backend, fmt = moe.CuTileBf16Config(), moe.QuantFormat.BF16
+    elif precision == "fp8":
+        backend, fmt = moe.CuTileFp8PerTensorBf16Config(), moe.QuantFormat.FP8PerTensor
+    else:
+        backend, fmt = moe.CuTileNvfp4Bf16Config(), moe.QuantFormat.NVFP4
     config = moe.MoEConfig(
         routing=moe.RoutingConfig(experts, ids.size(1)),
-        quant=moe.QuantConfig(weight=moe.QuantFormat.FP8PerTensor if fp8 else moe.QuantFormat.NVFP4),
+        quant=moe.QuantConfig(weight=fmt, activation=moe.QuantFormat.BF16),
         experts=moe.ExpertConfig(intermediate),
         activation=moe.ReLU2(),
         backend=moe.BackendOptions((backend,)),
     )
     layer = moe.MoELayer(config, device=x.device)
+    inputs = moe.MoEActivationPack(x, None, ids.int().contiguous(), routes)
     view = backend.prepare_weights(
         *pack(up),
         *pack(down),
@@ -544,15 +626,44 @@ def _cutile_weight_only(
         activation=config.activation,
     )
     runner = layer.runners[0]
-    inputs = moe.MoEActivationPack(x, None, ids.int().contiguous(), routes)
     out = layer(inputs, moe.MoEWeightPack({runner.backend_key: view}))
-    # The ungated cuTile runners store the down-projection input in token/slot order.
+    # At these small batch sizes all three cuTile runners keep activations in token/slot order.
     activated = runner._workspace.activation_out[: ids.numel()]
     return out, activated.view(*ids.shape, intermediate)
 
 
+def test_rwkv7s_weight_only_projection_batch_boundary() -> None:
+    from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+    from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sMLP
+
+    from megatron.bridge.models.rwkv7s.modeling_rwkv7s import _FlashRWKV7SLinear
+
+    # At 449 rows the previous TE backend changed the reduction order for the 34.6B model.
+    config = Rwkv7sConfig(hidden_size=4096, shared_expert_intermediate_size=2048)
+    with torch.device("cuda"):
+        shared = Rwkv7sMLP(config).bfloat16()
+        shared.up_proj = _FlashRWKV7SLinear(shared.up_proj)
+        shared.down_proj = _FlashRWKV7SLinear(shared.down_proj)
+        r_proj = _FlashRWKV7SLinear(torch.nn.Linear(4096, 4096, bias=False, dtype=torch.bfloat16))
+        rows = torch.randn(449, config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    flash = load_flash_rwkv2()
+    for proj, kernel in (
+        (r_proj, flash.pretrain_tmix_projection_bf16),
+        (shared, flash.pretrain_cmix_shared_experts_bf16),
+    ):
+        params = tuple(proj.parameters())
+        reference = kernel(rows, *params)
+        actual = proj(rows)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        torch.testing.assert_close(proj(rows[:-1]), actual[:-1], rtol=0, atol=0)
+        dy = torch.randn_like(actual)
+        grads = torch.autograd.grad(actual, (rows, *params), dy)
+        torch.testing.assert_close(grads, torch.autograd.grad(reference, (rows, *params), dy), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
-    ("mode", "use_nora"), [("fp8", None), ("fp8", False), ("nvfp4_mixed", None), ("nvfp4_mixed", True)]
+    ("mode", "use_nora"),
+    [("bf16", None), ("fp8", None), ("fp8", False), ("nvfp4_mixed", None), ("nvfp4_mixed", True)],
 )
 def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
     from megatron.bridge.training.model_load_save import temporary_distributed_context
@@ -574,13 +685,9 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
         ep_all_to_all_fp8_combine=False,
     )
     model = RWKV7SModel(cfg, None).cuda().train()
-    layer = model.hf.model.layers[1]
     batch = torch.randn(65, config.hidden_size, device="cuda", dtype=torch.bfloat16)
     batch[17:] *= 128
     x = batch[:17].requires_grad_()
-    with torch.no_grad():
-        for proj in (layer.linear_attn.r_proj, layer.mlp.shared_experts.up_proj):
-            torch.testing.assert_close(proj(x), F.linear(x, proj.weight), rtol=0, atol=0)
     if use_nora is not None:
         RWKV7SLoRA(dim=8, expert_dim=8, expert_alpha=16, use_nora=use_nora)(model)
         with torch.no_grad():
@@ -607,7 +714,7 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
                 routes=weights,
                 up=exported[f"{prefix}.up_proj"],
                 down=exported[f"{prefix}.down_proj"],
-                fp8=mode == "fp8" or i == 0,
+                precision="fp8" if i == 0 else mode,
             )
             torch.testing.assert_close(bank(batch, ids, weights), expected, rtol=0, atol=0)
             torch.testing.assert_close(actual, expected[: x.size(0)], rtol=0, atol=0)
@@ -629,6 +736,97 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
                 assert p.grad.isfinite().all() and p.grad.count_nonzero()
             else:
                 assert p.grad is None
+
+
+@pytest.mark.parametrize("mode", ["bf16", "nvfp4_mixed"])
+def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """Compare training with FlashRWKV2 inference on the merged HF weights."""
+    from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+
+    from megatron.bridge.training.model_load_save import temporary_distributed_context
+
+    if torch.cuda.get_device_capability() < (12, 0):
+        pytest.skip("Requires SM120+")
+    pytest.importorskip("flashinfer")
+    torch.manual_seed(2026)
+    config = _tiny_rwkv7s_config()
+    config.num_hidden_layers = 3
+    config.num_experts = 8
+    config.num_experts_per_tok = 4
+    config.moe_intermediate_size = 128
+    bridge = AutoBridge.from_hf_config(config)
+    cfg = replace(
+        bridge.get_model_config(),
+        expert_weight_only=True,
+        low_precision_mode=mode,
+        checkpoint_layers=True,
+        router_bias_update_rate=1e-3,
+    )
+    model = RWKV7SModel(cfg, None).cuda().train()
+    _perturb_zero_init_weights(model)
+    peft = RWKV7SLoRA(dim=8, alpha=16, expert_dim=8, expert_alpha=16, use_nora=True, train_router=True)
+    if mode == "bf16":
+        peft.target_modules.append("lm_head")
+        model.head_chunk_size = 24
+    peft(model)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=1e-3)
+    tokens = torch.randint(config.vocab_size, (1, 48), device="cuda")
+    # The first step moves B away from zero, the second exercises A and NoRA normalization.
+    for _ in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        model(tokens, labels=tokens.roll(-1, dims=1)).mean().backward()
+        optimizer.step()
+        model.update_router_bias()
+    assert all(p.grad.isfinite().all() and p.grad.count_nonzero() for p in trainable)
+
+    routes: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def capture_routes(
+        _module: torch.nn.Module, _inputs: tuple[torch.Tensor, ...], outputs: tuple[torch.Tensor, ...]
+    ) -> None:
+        routes.append((outputs[2], outputs[1]))
+
+    for layer in model.hf.model.layers:
+        layer.mlp.gate.register_forward_hook(capture_routes)
+    actual = model(tokens)
+    assert len(routes) == config.num_hidden_layers
+
+    def infer_experts(
+        rows: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, *, layer_idx: int, bank: Rwkv7sExperts
+    ) -> torch.Tensor:
+        torch.testing.assert_close((ids, weights), routes[layer_idx], rtol=0, atol=0)
+        return _cutile_weight_only(
+            rows,
+            ids=ids,
+            routes=weights,
+            up=bank.up_proj,
+            down=bank.down_proj,
+            precision="fp8" if mode == "nvfp4_mixed" and layer_idx != 1 else mode,
+        )[0]
+
+    with torch.no_grad(), temporary_distributed_context():
+        exported = dict(bridge.export_hf_weights([model], show_progress=False))
+        reference = _reference_from_state(config, exported)
+        reference.train(False)
+        # Use the same shared and routed expert backends as irwkv on the HF inference path.
+        for i, layer in enumerate(reference.model.layers):
+            bank = layer.mlp.experts
+            monkeypatch.setattr(bank, "forward", partial(infer_experts, layer_idx=i, bank=bank))
+            shared = layer.mlp.shared_experts
+            infer_shared = partial(
+                load_flash_rwkv2().pretrain_cmix_shared_experts_bf16,
+                up_weight=shared.up_proj.weight,
+                down_weight=shared.down_proj.weight,
+            )
+            monkeypatch.setattr(shared, "forward", infer_shared)
+        expected = reference(tokens, use_cache=False).logits
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    del actual
+    routes.clear()
+    with torch.no_grad():
+        model.cpu().to(tokens.device)
+        torch.testing.assert_close(model(tokens), expected, rtol=0, atol=0)
 
 
 def test_rwkv7s_flashinfer_mixed_expert_lora() -> None:

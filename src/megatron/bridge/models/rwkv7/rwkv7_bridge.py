@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 from megatron.core.distributed.fsdp.src.megatron_fsdp.megatron_fsdp import MegatronFSDP
-from megatron.core.utils import unwrap_model
+from megatron.core.utils import ensure_params_ready, unwrap_model
 from transformers import PretrainedConfig
 
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
@@ -72,6 +72,16 @@ class RWKV7Bridge(MegatronModelBridge):
         """Limit PEFT reload to projections that have exported weights."""
         return sorted({_split_hf_lora_weight_name(name)[0] for name in adapter_weight_names})
 
+    def materialize_adapter_weights(self, adapter_tasks: list[AdapterWeightConversionTask]) -> list[AdapterWeight]:
+        """Wait for the current adapter's buckets before merged or adapter-only export."""
+        ensure_params_ready(
+            task.param_weight
+            for adapter in adapter_tasks
+            for task in (adapter.linear_in_task, adapter.linear_out_task)
+        )
+        weights: list[AdapterWeight] = super().materialize_adapter_weights(adapter_tasks)
+        return weights
+
     def _merge_lora_adapter_weights(
         self,
         megatron_model: list[Any],
@@ -89,9 +99,12 @@ class RWKV7Bridge(MegatronModelBridge):
                 a = _normalize_nora_a(adapter.linear_in_weight.weight)
                 adapter = replace(adapter, linear_in_weight=adapter.linear_in_weight._replace(weight=a))
             weights.append(adapter)
-        if not weights:
+        if not weights or not converted_weights_dict:
             return converted_weights_dict
-        return super()._merge_lora_adapter_weights(megatron_model, converted_weights_dict, weights)
+        # A surrounding autocast context would narrow the FP32 adapter matmul before the base is added.
+        device = next(iter(converted_weights_dict.values())).device
+        with torch.autocast(device.type, enabled=False):
+            return super()._merge_lora_adapter_weights(megatron_model, converted_weights_dict, weights)
 
     def build_adapter_conversion_tasks(
         self,

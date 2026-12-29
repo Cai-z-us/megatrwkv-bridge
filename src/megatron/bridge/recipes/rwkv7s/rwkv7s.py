@@ -52,10 +52,10 @@ def rwkv7s_sso_param_group(param_name: str) -> Literal["sso", "adamw"]:
 
 
 class RWKV7SRouterBiasCallback(Callback):
-    """Update RWKV-7S FP32 ``e_score_correction_bias`` buffers after each optimizer step."""
+    """Invalidate merged execution weights and update FP32 router biases after each optimizer step."""
 
     def on_train_step_end(self, context: CallbackContext) -> None:
-        """Apply aux-loss-free expert load balancing to every RWKV7SModel chunk."""
+        """Finalize each RWKV7SModel chunk, including weight-only runs with a zero bias update rate."""
         apply_update = not bool(context.skipped_iter)
         for model in unwrap_model(context.model):
             if isinstance(model, RWKV7SModel):

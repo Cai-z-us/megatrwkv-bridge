@@ -10,17 +10,16 @@ operators (including `pretrain_tmix_wkv_prepare_from_kv_bf16`,
 
 Use this project's uv-managed environment and pinned Megatron-LM submodule.
 RWKV-7S training uses
-[FlashRWKV2 0.2.0a8](https://github.com/rwkv-rs/FlashRWKV2/commit/0899e90723dcfd60d7f6a1fd5168edce9aebd042)
+[FlashRWKV2 0.2.0a12](https://github.com/rwkv-rs/FlashRWKV2/commit/52ec0dd5ab3a279a2dae0de1ea35efa374001395)
 and
-[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/866f112cbadb93c8571bdbe45a977981431d590a).
-Use a CUDA PyTorch build in the range `>=2.11,<2.15` with the corresponding
-[tokenizers-rwkv](https://github.com/rwkv-rs/tokenizers-rwkv) implementation
-installed:
+[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/a5291fb10559a15769c34964542ddea39bb19789).
+Use a CUDA PyTorch build in the range `>=2.11,<2.15`. Installing
+`transformers[rwkv]` also installs the matching FlashRWKV2 and
+[tokenizers-rwkv](https://github.com/rwkv-rs/tokenizers-rwkv) revisions.
 
 ```bash
 timeout 300s uv --no-config pip install --python .venv/bin/python \
-  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@0899e90723dcfd60d7f6a1fd5168edce9aebd042' \
-  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@866f112cbadb93c8571bdbe45a977981431d590a'
+  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@a5291fb10559a15769c34964542ddea39bb19789'
 ```
 
 Run the examples with `uv run --no-sync` to retain the installed RWKV runtime.
@@ -45,18 +44,55 @@ The HF config must specify `model_type="rwkv7s"` and
 
 ### Weight-only routed experts for Unified RL
 
-Set `RWKV7SModelConfig.expert_weight_only=True` to match FlashInfer cuTile
-inference on SM12x. Use `low_precision_mode="fp8"` for W8A16 throughout or
-`"nvfp4_mixed"` for W4A16 in interior layers and W8A16 at the edges.
-This setting selects FlashInfer grouped experts, keeps dense projections
-in BF16 and disables FP8 expert-parallel communication. Bridge merges
-enabled LoRA or NoRA adapters into the expert weights before quantization.
+Set `RWKV7SModelConfig.expert_weight_only=True` for Unified RL. Use
+`low_precision_mode="bf16"` for unquantized BF16 experts, `"fp8"` for
+W8A16 throughout or `"nvfp4_mixed"` for W4A16 in interior layers and W8A16
+at the edges.
+This setting selects FlashInfer grouped experts and disables FP8
+expert-parallel communication. FlashRWKV2 projects TimeMix R/K/V/O and
+the shared experts in BF16. The router returns FP32 weights in the same
+slot order as packed inference. The LM head produces FP32 logits for
+both full and chunked readout.
 
-Both projections take BF16 inputs, accumulate in FP32, apply the per-expert
+Bridge merges LoRA and NoRA deltas in FP32 and rounds once to BF16 for
+both training and HF export. Only W8A16 and W4A16 experts then undergo
+quantization. A full, unadapted BF16 expert bank uses its master weights
+directly. Microbatches and checkpoint replay reuse the merged projections
+and packed expert codes.
+
+When LoRA or NoRA targets `lm_head`, the GPU token loss uses FlashRWKV2's
+`pretrain_head_logprob_stats` and computes log probabilities as
+`(selected - maximum) - logsum`, matching irwkv. All readout and state-passing
+chunks in a forward pass share FP32 factors. Their gradients accumulate in
+FP32 before a single conversion to the parameter dtype.
+The input gradient reuses one FP32 copy of the merged head during backward.
+
+Estimated execution cache size per rank for the 32-layer 34.6B model
+with adapters on all six dense projections and both routed projections
+
+| Mode | EP4 | EP8 |
+| --- | ---: | ---: |
+| `nvfp4_mixed` | 9.1 GiB | 7.1 GiB |
+| `bf16` | 19 GiB | 12 GiB |
+
+Both projections take BF16 inputs, accumulate in FP32, apply any per-expert
 scale in FP32 and round to BF16. ReLU² runs in FP32 on the rounded up
-projection and returns BF16 input to the down projection. With EP=1,
-Bridge combines the rounded down projections in top-k slot order using
-FP32 fused multiply-add. Distributed EP retains its per-rank reduction.
+projection and returns BF16 input to the down projection. EP dispatch
+sends one input row per token and destination rank. Each rank returns
+one BF16 down projection per route. The token owner combines them in
+top-k slot order using FP32 fused multiply-add and rounds once to BF16.
+
+When using Megatron's distributed optimizer, register
+`RWKV7SRouterBiasCallback` even at a zero router bias update rate. Custom
+training loops can call `model.update_router_bias(apply_update=step_succeeded)`
+after each step. This invalidates changed execution weights when the
+optimizer writes flat buffers. With `overlap_param_gather`, a cache miss
+waits for the participating MCore buckets before merging or packing.
+
+`model.cpu()`, `model.to(...)` and `model.load_state_dict(...)` discard
+execution caches. The next forward rebuilds each entry on demand.
+Call `model.refresh_cache()` before offloading raw parameter buffers
+directly, or after refitting weights or replacing adapter buffers in place.
 
 ## Fused head metrics
 
@@ -142,8 +178,13 @@ bridge.save_hf_pretrained(models, "HF_EXPORT_DIRECTORY")
 
 ## Tests
 
-The weight-only parity test uses FlashInfer's native cuTile W4A16 and
-W8A16 runners on SM12x and requires a working `tileiras` compiler.
+The parity tests use FlashInfer's native cuTile BF16, W4A16 and W8A16
+runners on SM12x and require a working `tileiras` compiler.
+`test_rwkv7s_weight_only_inference_after_optimizer_step` runs two AdamW
+updates in BF16 and mixed NVFP4 modes, reloads the merged HF export and
+compares router slots, weights and logits before and after CPU offload.
+The BF16 case also trains a chunked NoRA `lm_head` and runs the exported
+experts through `CuTileBf16Config` with `ReLU2`.
 
 ```bash
 timeout 300s uv run --no-sync python -m pytest tests/unit_tests/models/test_rwkv7s.py -q

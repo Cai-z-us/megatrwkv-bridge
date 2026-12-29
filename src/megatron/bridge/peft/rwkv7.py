@@ -6,15 +6,15 @@
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from itertools import accumulate
-from typing import Any, cast
+from typing import Any, Self, cast
 from zlib import crc32
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from megatron.core.utils import get_pg_rank, get_pg_size, unwrap_model
+from megatron.core.utils import ensure_params_ready, get_pg_rank, get_pg_size, unwrap_model
 from peft.tuners.lora.config import LoraConfig
 from peft.tuners.lora.layer import Linear
 from torch import nn
@@ -111,6 +111,15 @@ def _grouped_lora_wgrad(grad_out: torch.Tensor, inp: torch.Tensor, m_indptr: tor
     experts, n, k = m_indptr.numel() - 1, grad_out.size(1), inp.size(1)
     if not inp.size(0):
         return inp.new_zeros((experts, n, k))
+    if inp.device.type == "cpu":
+        offsets = m_indptr.tolist()
+        with torch.autocast("cpu", enabled=False):
+            return torch.stack(
+                [
+                    (grad_out[start:end].float().T @ inp[start:end].float()).to(inp.dtype)
+                    for start, end in zip(offsets, offsets[1:])
+                ]
+            )
     grad = inp.new_empty((experts, n, k))
     bn, bk = (16 if n <= 16 else 32), (16 if k <= 16 else 64)
     _grouped_lora_wgrad_kernel[(triton.cdiv(n, bn), triton.cdiv(k, bk), experts)](
@@ -126,6 +135,16 @@ def _grouped_bf16(
 
     if not x.size(0):
         return x.new_empty((0, weight.size(1)), dtype=out_dtype)
+    if x.device.type == "cpu":
+        offsets = m_indptr.tolist()
+        with torch.autocast("cpu", enabled=False):
+            return torch.cat(
+                [
+                    F.linear(x[start:end].float(), w.float()).to(out_dtype)
+                    for start, end, w in zip(offsets, offsets[1:], weight)
+                    if start != end
+                ]
+            )
     out: torch.Tensor = _flashinfer_op("grouped_mm_bf16")(
         x.contiguous(), weight.contiguous(), m_indptr, out_dtype=out_dtype, backend="cudnn"
     )
@@ -153,6 +172,14 @@ class _SM120GroupedLoRAFunction(torch.autograd.Function):
         return dx, _grouped_lora_wgrad(dh, x, indptr), _grouped_lora_wgrad(dy, h, indptr), None, None
 
 
+_WeightVersions = tuple[tuple[int, int], ...]
+
+
+def _weight_versions(*tensors: torch.Tensor) -> _WeightVersions:
+    """Track storage replacement and in-place optimizer updates without synchronizing the GPU."""
+    return tuple((tensor.data_ptr(), tensor._version) for tensor in tensors)
+
+
 def _normalize_nora_a(weight: torch.Tensor) -> torch.Tensor:
     """Column-normalize each NoRA A matrix in FP32 to match FlashRWKV2's fused kernel."""
     a = weight.float()
@@ -161,37 +188,88 @@ def _normalize_nora_a(weight: torch.Tensor) -> torch.Tensor:
 
 def _lora_delta_weight(a: torch.Tensor, b: torch.Tensor, *, use_nora: bool, scaling: float) -> torch.Tensor:
     a_eff = _normalize_nora_a(a) if use_nora else a.float()
-    return (b.float() @ a_eff) * scaling
+    delta = b.float() @ a_eff
+    return delta if scaling == 1.0 else delta.mul_(scaling)
 
 
+@torch.no_grad()
 def _merge_expert_weights(
     weight: torch.Tensor, a: torch.Tensor, b: torch.Tensor, *, use_nora: bool, scaling: float
 ) -> torch.Tensor:
     # Use the same per-expert FP32 matmul during training and export. Batched
     # matmul can round differently and change codes after the BF16 merge.
-    with torch.autocast("cuda", enabled=False):
-        # Preallocate during export and forward. In backward, stacking avoids a
-        # CopySlices backward that copies the entire bank once per expert.
-        merged = None if torch.is_grad_enabled() else torch.empty_like(weight)
-        rows = []
+    with torch.autocast(weight.device.type, enabled=False):
+        merged = torch.empty_like(weight)
         for i, (ai, bi) in enumerate(zip(a.unbind(), b.unbind(), strict=True)):
             delta = _lora_delta_weight(ai, bi, use_nora=use_nora, scaling=scaling)
-            value = (weight[i].float() + delta).to(weight.dtype)
-            if merged is None:
-                rows.append(value)
-            else:
-                merged[i] = value
-        return torch.stack(rows) if merged is None else merged
+            merged[i] = delta.add_(weight[i])
+            del delta
+        return merged
+
+
+class _MergedLoRAFactors(torch.autograd.Function):
+    """Attach low-rank factor gradients without forming a dense weight gradient."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        output: torch.Tensor,
+        x: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        scale: float,
+        weight: torch.Tensor | None,
+        cast_weight: Callable[[torch.Tensor], torch.Tensor] | None,
+    ) -> torch.Tensor:
+        if output.dtype != torch.float32:
+            a, b = a.to(x.dtype), b.to(x.dtype)
+        ctx.save_for_backward(x, a, b, weight)
+        ctx.scale = scale
+        ctx.cast_weight = cast_weight
+        return output
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        x, a, b, weight = ctx.saved_tensors
+        x = x.reshape(-1, x.size(-1))
+        dy = grad.reshape(-1, grad.size(-1))
+        if ctx.scale != 1.0:
+            dy = dy * ctx.scale
+        if dy.dtype == torch.float32:
+            with torch.autocast(dy.device.type, enabled=False):
+                # The merged weight already includes the adapter scale. Only dA and dB use scaled dy.
+                dx = None
+                if weight is not None:
+                    dx = (grad @ ctx.cast_weight(weight)).to(x.dtype)
+                x = x.float()
+                return grad, dx, (dy @ b).T @ x, dy.T @ (x @ a.T), None, None, None
+        return grad, None, (dy @ b).T @ x, dy.T @ (x @ a.T), None, None, None
 
 
 class _RWKV7LoRALinear(Linear):
     """Expose Bridge's adapter enable/disable API on a HF PEFT layer."""
 
     use_nora: dict[str, bool]
+    _merge_on_forward: bool = False
+    _merged_weight_cache: tuple[_WeightVersions, torch.Tensor] | None = None
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
+        # This execution copy is not a buffer and must not pin the old device.
+        self._merged_weight_cache = None
+        super()._apply(fn, recurse=recurse)  # type: ignore[no-untyped-call]  # PyTorch's Module._apply is untyped.
+        return self
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        self._merged_weight_cache = None
+        super()._load_from_state_dict(*args, **kwargs)
 
     @property
     def _adapter_enabled(self) -> bool:
         return not self.disable_adapters
+
+    @property
+    def _use_merged_weight(self) -> bool:
+        return self._merge_on_forward and self._adapter_enabled and not self.merged
 
     def enable_adapter_layers(self) -> None:
         """Enable the adapter in fused RWKV projections."""
@@ -203,23 +281,81 @@ class _RWKV7LoRALinear(Linear):
 
     def delta_weight(self, adapter: str = "default") -> torch.Tensor:
         """Keep the delta in FP32 for a single rounding step when merging a master."""
-        return _lora_delta_weight(
-            self.lora_A[adapter].weight,
-            self.lora_B[adapter].weight,
-            use_nora=self.use_nora[adapter],
-            scaling=self.scaling[adapter],
-        )
+        a = cast(nn.Parameter, self.lora_A[adapter].weight)
+        b = cast(nn.Parameter, self.lora_B[adapter].weight)
+        # Direct reads bypass the owning linear modules' DDP forward pre-hooks.
+        ensure_params_ready((self.base_layer.weight, a, b))
+        with torch.autocast(a.device.type, enabled=False):
+            return _lora_delta_weight(a, b, use_nora=self.use_nora[adapter], scaling=self.scaling[adapter])
 
     def get_delta_weight(self, adapter: str) -> torch.Tensor:
         """Return the base-dtype delta expected by PEFT's merge and unmerge."""
         if not getattr(self, "use_nora", {}).get(adapter, False):
+            ensure_params_ready((self.base_layer.weight, self.lora_A[adapter].weight, self.lora_B[adapter].weight))
             return super().get_delta_weight(adapter)
         return self.delta_weight(adapter).to(self.get_base_layer().weight.dtype)
 
-    def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    def _merged_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        weight = cast(nn.Parameter, self.base_layer.weight)
+        a = cast(torch.Tensor, self.lora_A["default"].weight)
+        b = cast(torch.Tensor, self.lora_B["default"].weight)
+        if self._merged_weight_cache is None or self._merged_weight_cache[0] != _weight_versions(weight, a, b):
+            self._merged_weight_cache = None
+            # Reuse one rounded copy across microbatches, including activation replay.
+            with torch.inference_mode(False), torch.no_grad():
+                merged = self.delta_weight().add_(weight).to(weight.dtype)
+            # The gather callback can replace storage or bump a factor's version.
+            self._merged_weight_cache = _weight_versions(weight, a, b), merged
+        if torch.is_grad_enabled():
+            if self.use_nora["default"]:
+                a = _normalize_nora_a(a)
+            if self.base_layer.output_fp32:
+                a, b = a.float(), b.float()
+        merged = self._merged_weight_cache[1]
+        if self.base_layer.output_fp32 and merged.device.type == "cpu":
+            # The CPU reference uses FP32 linear. Convert once for all chunks.
+            merged = merged.float()
+        return merged, a, b
+
+    def _project_merged(
+        self,
+        x: torch.Tensor,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        cast_weight: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        weight, a, b = weights
+        input_weight = weight if cast_weight is not None and x.requires_grad else None
+        output: torch.Tensor = self.base_layer(x.detach() if input_weight is not None else x, weight=weight)
+        if torch.is_grad_enabled():
+            output = _MergedLoRAFactors.apply(output, x, a, b, self.scaling["default"], input_weight, cast_weight)
+        return output
+
+    def _merged_head_projection(self) -> Callable[[torch.Tensor], torch.Tensor]:
+        # Share FP32 factor nodes across all readout and state checkpoints. FlashRWKV2's
+        # single-projection backward would otherwise cast the whole vocabulary per chunk.
+        weights = self._merged_weights()
+        if not torch.is_grad_enabled():
+            return partial(self._project_merged, weights=weights)
+
+        @cache
+        def cast_weight(weight: torch.Tensor) -> torch.Tensor:
+            # autograd.grad may request only dX and prune the factor branch.
+            torch.autograd.Variable._execution_engine.queue_callback(cast_weight.cache_clear)
+            return weight.float()
+
+        b = weights[2]
+        if b.grad_fn is not None:
+            # Once dB has accumulated, release the FP32 copy even if the loss stays alive.
+            b.grad_fn.register_prehook(lambda grads: cast_weight.cache_clear())
+        return partial(self._project_merged, weights=weights, cast_weight=cast_weight)
+
+    def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         """Use normalized A for direct module calls as well as fused execution."""
+        if self._use_merged_weight:
+            return self._project_merged(x, self._merged_weights())
         if not getattr(self, "use_nora", {}).get("default", False) or self.disable_adapters or self.merged:
             return super().forward(x, *args, **kwargs)
+        ensure_params_ready((self.lora_A["default"].weight, self.lora_B["default"].weight))
         a = _normalize_nora_a(self.lora_A["default"].weight).to(x.dtype)
         b = self.lora_B["default"].weight.to(x.dtype)
         return self.base_layer(x) + F.linear(F.linear(x, a), b) * self.scaling["default"]
@@ -362,13 +498,16 @@ class _RWKV7SGroupedLoRA(nn.Module):
 
     def merge_into(self, experts: nn.Module, name: str, merge: Callable[[torch.Tensor, torch.Tensor], object]) -> None:
         """Apply each local delta, delegating ownership and repacking to sharded experts."""
-        merge_lora = getattr(experts, "merge_lora_and_refresh", None)
-        if merge_lora is not None:
-            merge_lora(name, self, merge)
-            return
         projection = getattr(experts, f"{name}_proj")
-        for i in range(self.local_num_experts):
-            merge(_expert_weight(projection, i), self.delta_weight(i))
+        weights = (projection,) if isinstance(projection, torch.Tensor) else projection.parameters()
+        ensure_params_ready((self.lora_A, self.lora_B, *weights))
+        with torch.autocast(self.lora_A.device.type, enabled=False):
+            merge_lora = getattr(experts, "merge_lora_and_refresh", None)
+            if merge_lora is not None:
+                merge_lora(name, self, merge)
+                return
+            for i in range(self.local_num_experts):
+                merge(_expert_weight(projection, i), self.delta_weight(i))
 
     def sample_delta(self, offsets_1d: torch.Tensor) -> torch.Tensor:
         """Evaluate flattened delta coordinates for each expert using only the factors."""
@@ -451,6 +590,7 @@ def merge_and_reset_lora_adapters(
     for chunk in unwrap_model(model if isinstance(model, list) else [model]):
         for module in chunk.modules():
             if isinstance(module, _RWKV7LoRALinear):
+                module._merged_weight_cache = None
                 base_layer = module.get_base_layer()
                 weight = cast(nn.Parameter, base_layer.weight)
                 gen = _adapter_generator(weight.device, seed, param_idx=param_idx, ep_rank=0)
@@ -575,6 +715,7 @@ class RWKV7SLoRA(RWKV7LoRA):
         from megatron.bridge.models.rwkv7s.modeling_rwkv7s import (
             _FlashInferNVFP4Experts,
             _FlashInferNVFP4Linear,
+            _FlashRWKV7SLinear,
             _NativeRwkv7sExperts,
             _Rwkv7sEPExperts,
         )
@@ -624,4 +765,9 @@ class RWKV7SLoRA(RWKV7LoRA):
                         if ep_size > 1:
                             param.allreduce = False
                 return module
-        return super().transform(module, name, prefix)
+        result = super().transform(module, name, prefix)
+        if isinstance(result, _RWKV7LoRALinear):
+            if name == "lm_head" and isinstance(module, nn.Linear) and getattr(module, "_rwkv7s_weight_only", False):
+                result.base_layer = _FlashRWKV7SLinear(module, output_fp32=True)
+            result._merge_on_forward = isinstance(result.base_layer, _FlashRWKV7SLinear)
+        return result
