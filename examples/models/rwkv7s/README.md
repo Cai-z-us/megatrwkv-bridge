@@ -10,17 +10,17 @@ operators (including `pretrain_tmix_wkv_prepare_from_kv_bf16`,
 
 Use this project's uv-managed environment and pinned Megatron-LM submodule.
 RWKV-7S training uses
-[FlashRWKV2 0.2.0a8](https://github.com/rwkv-rs/FlashRWKV2/commit/0899e90723dcfd60d7f6a1fd5168edce9aebd042)
+[FlashRWKV2 0.2.0a12](https://github.com/rwkv-rs/FlashRWKV2/commit/463deb64f2be0264c92e136d11a676da051040f4)
 and
-[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/866f112cbadb93c8571bdbe45a977981431d590a).
+[transformers-rwkv 5.24.1](https://github.com/rwkv-rs/transformers-rwkv/commit/c17d766cf1bab562afb0874e6308e05c8e2c6348).
 Use a CUDA PyTorch build in the range `>=2.11,<2.15` with the corresponding
 [tokenizers-rwkv](https://github.com/rwkv-rs/tokenizers-rwkv) implementation
 installed:
 
 ```bash
 timeout 300s uv --no-config pip install --python .venv/bin/python \
-  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@0899e90723dcfd60d7f6a1fd5168edce9aebd042' \
-  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@866f112cbadb93c8571bdbe45a977981431d590a'
+  'FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@463deb64f2be0264c92e136d11a676da051040f4' \
+  'transformers[rwkv] @ git+https://github.com/rwkv-rs/transformers-rwkv.git@c17d766cf1bab562afb0874e6308e05c8e2c6348'
 ```
 
 Run the examples with `uv run --no-sync` to retain the installed RWKV runtime.
@@ -48,15 +48,33 @@ The HF config must specify `model_type="rwkv7s"` and
 Set `RWKV7SModelConfig.expert_weight_only=True` to match FlashInfer cuTile
 inference on SM12x. Use `low_precision_mode="fp8"` for W8A16 throughout or
 `"nvfp4_mixed"` for W4A16 in interior layers and W8A16 at the edges.
-This setting selects FlashInfer grouped experts, keeps dense projections
-in BF16 and disables FP8 expert-parallel communication. Bridge merges
-enabled LoRA or NoRA adapters into the expert weights before quantization.
+This setting selects FlashInfer grouped experts and disables FP8
+expert-parallel communication. FlashRWKV2 projects TimeMix R/K/V/O and
+the shared experts in BF16. The router returns FP32 weights in the same
+slot order as packed inference. The LM head produces FP32 logits for
+both full and chunked readout.
+
+Bridge merges LoRA and NoRA deltas into the dense and routed expert
+masters in FP32, rounds once to BF16, then quantizes each routed expert
+for execution. HF export uses the same BF16 merge. Microbatches and
+checkpoint replay reuse the merged dense weights and packed expert codes.
+For the 32-layer 34.6B model with adapters on all six dense projections
+and both routed projections, these caches take about 9.1 GiB per rank at
+EP4 and 7.1 GiB at EP8.
 
 Both projections take BF16 inputs, accumulate in FP32, apply the per-expert
 scale in FP32 and round to BF16. ReLU² runs in FP32 on the rounded up
-projection and returns BF16 input to the down projection. With EP=1,
-Bridge combines the rounded down projections in top-k slot order using
-FP32 fused multiply-add. Distributed EP retains its per-rank reduction.
+projection and returns BF16 input to the down projection. EP dispatch
+sends one input row per token and destination rank. Each rank returns
+one BF16 down projection per route. The token owner combines them in
+top-k slot order using FP32 fused multiply-add and rounds once to BF16.
+
+When using Megatron's distributed optimizer, register
+`RWKV7SRouterBiasCallback` even at a zero router bias update rate. Custom
+training loops can call `model.update_router_bias(apply_update=step_succeeded)`
+after each step. This invalidates changed execution weights when the
+optimizer writes flat buffers. Call `model.refresh_cache()` after refitting
+the model or replacing adapter buffers in place.
 
 ## Fused head metrics
 
@@ -142,8 +160,11 @@ bridge.save_hf_pretrained(models, "HF_EXPORT_DIRECTORY")
 
 ## Tests
 
-The weight-only parity test uses FlashInfer's native cuTile W4A16 and
-W8A16 runners on SM12x and requires a working `tileiras` compiler.
+The weight-only parity tests use FlashInfer's native cuTile W4A16 and
+W8A16 runners on SM12x and require a working `tileiras` compiler.
+`test_rwkv7s_weight_only_inference_after_optimizer_step` runs two AdamW
+updates, reloads the merged HF export and compares router slots, weights
+and logits with training.
 
 ```bash
 timeout 300s uv run --no-sync python -m pytest tests/unit_tests/models/test_rwkv7s.py -q

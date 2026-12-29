@@ -38,7 +38,7 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     router_bias_update_rate: float = 0.0
     """Aux-loss-free sigmoid router bias update step size; zero disables updates."""
     use_te_projections: bool = True
-    """Use Transformer Engine for TimeMix r/k/v/o and shared and routed expert projections."""
+    """Use Transformer Engine for projections unless overridden by a FlashInfer or weight-only backend."""
     low_precision_mode: RWKV7SLowPrecisionMode = "nvfp4_mixed"
     """Use BF16 masters. Mixed mode uses NVFP4 for both interior routed expert projections and FP8 elsewhere."""
     low_precision_edge_layers: int = 1
@@ -46,7 +46,7 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     use_flashinfer_grouped_experts: bool | None = None
     """Automatically select FlashInfer grouped NVFP4 on SM12x when unset."""
     expert_weight_only: bool = False
-    """Use W8A16 or mixed W4A16 routed experts with BF16 dense projections and unquantized EP traffic."""
+    """Use W8A16 or mixed W4A16 experts, FlashRWKV2 BF16 dense projections and slot-ordered EP reduction."""
     prepack_frozen_weights: bool = False
     """Keep execution copies of frozen FlashInfer projections for forward and dgrad."""
     shard_frozen_bf16_master: bool = False

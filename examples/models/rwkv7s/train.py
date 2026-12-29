@@ -217,7 +217,7 @@ def main() -> None:
         cfg.optimizer.use_distributed_optimizer = args.distributed_optimizer
 
     callbacks: list[Callback] = []
-    if cfg.model.router_bias_update_rate > 0:
+    if cfg.model.router_bias_update_rate > 0 or cfg.model.expert_weight_only:
         callbacks.append(RWKV7SRouterBiasCallback())
     if args.export_hf:
         source = Path(args.config).parent

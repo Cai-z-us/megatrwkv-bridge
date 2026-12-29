@@ -89,9 +89,12 @@ class RWKV7Bridge(MegatronModelBridge):
                 a = _normalize_nora_a(adapter.linear_in_weight.weight)
                 adapter = replace(adapter, linear_in_weight=adapter.linear_in_weight._replace(weight=a))
             weights.append(adapter)
-        if not weights:
+        if not weights or not converted_weights_dict:
             return converted_weights_dict
-        return super()._merge_lora_adapter_weights(megatron_model, converted_weights_dict, weights)
+        # A surrounding autocast context would narrow the FP32 adapter matmul before the base is added.
+        device = next(iter(converted_weights_dict.values())).device
+        with torch.autocast(device.type, enabled=False):
+            return super()._merge_lora_adapter_weights(megatron_model, converted_weights_dict, weights)
 
     def build_adapter_conversion_tasks(
         self,

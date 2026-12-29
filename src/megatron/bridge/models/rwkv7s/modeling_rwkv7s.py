@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
     from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts, Rwkv7sFeedForward
 
-    from megatron.bridge.peft.rwkv7 import _RWKV7SGroupedLoRA
+    from megatron.bridge.peft.rwkv7 import _RWKV7SGroupedLoRA, _WeightVersions
 
 try:
     from transformer_engine.pytorch import Linear as _TELinearBase
@@ -90,6 +90,29 @@ def _load_te_extra_state(
 ) -> None:
     # HF checkpoints contain the BF16 weights; these recipes do not need saved amax history.
     state_dict.setdefault(f"{prefix}_extra_state", torch.empty(0, dtype=torch.uint8))
+
+
+class _FlashRWKV7SLinear(torch.nn.Linear):
+    """Use the same BF16 projection and accumulation order as RWKV-7S decoding."""
+
+    def __init__(self, linear: torch.nn.Linear, *, output_fp32: bool = False) -> None:
+        super().__init__(linear.in_features, linear.out_features, bias=False, device="meta", dtype=linear.weight.dtype)
+        self.weight = linear.weight
+        self.output_fp32 = output_fp32
+
+    @torch.no_grad()
+    def merge_delta_and_refresh(self, delta: torch.Tensor, merge: _MergeWeight) -> None:
+        """Add the FP32 adapter delta before rounding the master back to BF16."""
+        merge(self.weight, delta)
+
+    def forward(self, x: torch.Tensor, *, weight: torch.Tensor | None = None) -> torch.Tensor:
+        """Project with the master or a merged adapter weight."""
+        from transformers.integrations.flash_rwkv2 import load_flash_rwkv2
+
+        flash = load_flash_rwkv2()
+        project = flash.pretrain_head_linear_bf16 if self.output_fp32 else flash.pretrain_tmix_projection_bf16
+        output: torch.Tensor = project(x, self.weight if weight is None else weight)
+        return output
 
 
 class _TERwkv7sLinear(_TELinearBase):
@@ -207,6 +230,7 @@ if triton is not None:
         OUT_R: tl.constexpr,
         OUT_H: tl.constexpr,
         WEIGHT_R: tl.constexpr,
+        FUSE_WEIGHTS: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ) -> None:
         row = tl.program_id(0).to(tl.int64)
@@ -217,9 +241,11 @@ if triton is not None:
         for i in range(start, end):
             route = tl.load(order + i)
             out = tl.load(local_out + route * OUT_R + h * OUT_H, h < WIDTH, 0).to(tl.float32)
-            if route_weights is not None:
-                out *= tl.load(route_weights + route * WEIGHT_R).to(tl.float32)
-            acc += out
+            if route_weights is None:
+                acc += out
+            else:
+                weight = tl.load(route_weights + route * WEIGHT_R).to(tl.float32)
+                acc = tl.fma(out, weight, acc) if FUSE_WEIGHTS else acc + out * weight
         tl.store(combined + row * WIDTH + h, acc, h < WIDTH)
 
     @triton.jit
@@ -357,7 +383,7 @@ def _all_to_all_rows(
 
 def _exchange_dispatch(
     rows: torch.Tensor,
-    weights: torch.Tensor,
+    weights: torch.Tensor | None,
     send_unique_splits: list[int],
     recv_unique_splits: list[int],
     send_route_splits: list[int],
@@ -366,10 +392,12 @@ def _exchange_dispatch(
     *,
     fp8: bool,
     comm_stream: torch.cuda.Stream | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    weights = weights.contiguous()
-    recv_weights = weights.new_empty(sum(recv_route_splits))
-    _all_to_all_single(recv_weights, weights, recv_route_splits, send_route_splits, group, comm_stream)
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    recv_weights = None
+    if weights is not None:
+        weights = weights.contiguous()
+        recv_weights = weights.new_empty(sum(recv_route_splits))
+        _all_to_all_single(recv_weights, weights, recv_route_splits, send_route_splits, group, comm_stream)
     recv_rows = _all_to_all_rows(rows, recv_unique_splits, send_unique_splits, group, fp8=fp8, comm_stream=comm_stream)
     return recv_rows, recv_weights
 
@@ -381,7 +409,7 @@ class _DispatchAllToAll(torch.autograd.Function):
     def forward(
         ctx: Any,
         rows: torch.Tensor,
-        weights: torch.Tensor,
+        weights: torch.Tensor | None,
         send_unique_splits: list[int],
         recv_unique_splits: list[int],
         send_route_splits: list[int],
@@ -389,8 +417,8 @@ class _DispatchAllToAll(torch.autograd.Function):
         group: dist.ProcessGroup,
         fp8: bool,
         fp8_combine: bool = False,
-        pre_dispatched: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        pre_dispatched: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         ctx.group = group
         ctx.fp8 = fp8
         ctx.fp8_combine = fp8_combine
@@ -398,7 +426,8 @@ class _DispatchAllToAll(torch.autograd.Function):
         ctx.send_route_splits, ctx.recv_route_splits = send_route_splits, recv_route_splits
         if pre_dispatched is not None:
             recv_rows, recv_weights = pre_dispatched
-            return recv_rows.view_as(recv_rows), recv_weights.view_as(recv_weights)
+            weights_view = recv_weights.view_as(recv_weights) if recv_weights is not None else None
+            return recv_rows.view_as(recv_rows), weights_view
         return _exchange_dispatch(
             rows, weights, send_unique_splits, recv_unique_splits, send_route_splits, recv_route_splits, group, fp8=fp8
         )
@@ -441,8 +470,9 @@ def _reduce_routes(
         width,
         *rows.stride(),
         weights.stride(0) if weights is not None else 0,
+        fuse_weights,
         256,
-        enable_fp_fusion=fuse_weights,
+        enable_fp_fusion=False,
     )
     return combined
 
@@ -468,11 +498,11 @@ def _route_layout(indices: torch.Tensor, num_unique: int) -> tuple[torch.Tensor,
 
 
 def _gather_routes(
-    x: torch.Tensor, indices: torch.Tensor
+    x: torch.Tensor, indices: torch.Tensor, layout: tuple[torch.Tensor, torch.Tensor] | None = None
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
     if triton is None or not x.is_cuda or not x.size(0):
-        return x.index_select(0, indices), None
-    layout = _route_layout(indices, x.size(0))
+        return x.index_select(0, indices), layout
+    layout = layout or _route_layout(indices, x.size(0))
     return _GatherRoutes.apply(x, indices, *layout), layout
 
 
@@ -491,11 +521,23 @@ class _WeightedPreCombine(torch.autograd.Function):
     ) -> torch.Tensor:
         ctx.save_for_backward(local_out, route_weights, recv_indices)
         width = local_out.size(1)
-        if triton is not None and local_out.is_cuda and num_unique:
+        if not num_unique:
+            return local_out.new_empty((0, width))
+        if triton is not None and local_out.is_cuda:
             order, offsets = layout or _route_layout(recv_indices, num_unique)
             return _reduce_routes(local_out, route_weights, order, offsets, fuse_weights=fuse_weights)
         combined = local_out.new_zeros((num_unique, width), dtype=torch.float32)
-        combined.index_add_(0, recv_indices, local_out.float() * route_weights.float().unsqueeze(-1))
+        if fuse_weights:
+            # Keep the BF16 x FP32 product exact until each FP32 addition, as in cuTile's FMA.
+            assert layout is not None
+            order, offsets = layout
+            for slot in range(int(offsets.diff().max())):
+                positions = offsets[:-1] + slot
+                valid = positions < offsets[1:]
+                routes = order[positions[valid]]
+                combined[valid] = (combined[valid] + local_out[routes].double() * route_weights[routes, None]).float()
+        else:
+            combined.index_add_(0, recv_indices, local_out.float() * route_weights.float().unsqueeze(-1))
         return combined.to(local_out.dtype)
 
     @staticmethod
@@ -565,16 +607,28 @@ def _topk_routes(
     num_experts: int,
     *,
     local: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Start in HF's top-k-position-major order within each expert.
-    expert_ids, order = top_k_index.T.reshape(-1).sort(stable=True)
+    expert_weight_only: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+    # cuTile consumes token-major slots. Other backends use HF's top-k-position-major order.
+    if not expert_weight_only:
+        top_k_index, top_k_weights = top_k_index.T, top_k_weights.T
+    expert_ids, order = top_k_index.reshape(-1).sort(stable=True)
     # HF uses num_experts as a sentinel for a masked route.
     if not local:
         num_routes = torch.searchsorted(expert_ids, num_experts).item()
         expert_ids, order = expert_ids[:num_routes], order[:num_routes]
-    token_indices = order.remainder(max(hidden_states.size(0), 1))
-    weights = top_k_weights.T.reshape(-1).index_select(0, order)
-    return expert_ids, token_indices, weights
+    weights = top_k_weights.reshape(-1).index_select(0, order)
+    num_tokens = hidden_states.size(0)
+    if expert_weight_only:
+        top_k = top_k_index.size(1)
+        token_indices = order // top_k
+        slots = order.argsort()
+        if local:
+            offsets = torch.arange(num_tokens + 1, device=order.device, dtype=torch.int32) * top_k
+        else:
+            offsets = _expert_offsets(token_indices.index_select(0, slots), num_tokens)
+        return expert_ids, token_indices, weights, (slots, offsets)
+    return expert_ids, order.remainder(max(num_tokens, 1)), weights, None
 
 
 class _EPDispatch:
@@ -585,7 +639,8 @@ class _EPDispatch:
         hidden_states: torch.Tensor,
         expert_ids: torch.Tensor,
         token_indices: torch.Tensor,
-        weights: torch.Tensor,
+        weights: torch.Tensor | None,
+        slot_layout: tuple[torch.Tensor, torch.Tensor] | None = None,
         *,
         experts_per_peer: int,
         group: dist.ProcessGroup,
@@ -594,6 +649,11 @@ class _EPDispatch:
     ) -> None:
         self.hidden_states = hidden_states
         self.weights = weights
+        self.slot_layout = slot_layout
+        self.token_indices = token_indices
+        # Weight-only experts send unweighted BF16 routes back through every EP level.
+        # Only the token owner has the original slot order and the FP32 router weights.
+        self.return_routes = slot_layout is not None or weights is None
         self.group = group
         self.fp8 = fp8
         self.fp8_combine = fp8_combine
@@ -627,11 +687,13 @@ class _EPDispatch:
         self.recv_expert_ids, self.local_order = recv_routes.remainder(experts_per_peer).sort(stable=True)
         self.recv_indices = (recv_routes // experts_per_peer + source_offsets).index_select(0, self.local_order)
 
-    def start_dispatch(self, comm_stream: torch.cuda.Stream | None) -> Callable[[], tuple[torch.Tensor, torch.Tensor]]:
+    def start_dispatch(
+        self, comm_stream: torch.cuda.Stream | None
+    ) -> Callable[[], tuple[torch.Tensor, torch.Tensor | None]]:
         rows = self.hidden_states.index_select(0, self.unique_tokens)
         args = (
             rows,
-            self.weights,
+            None if self.return_routes else self.weights,
             self.send_unique_splits,
             self.recv_unique_splits,
             self.send_route_splits,
@@ -645,29 +707,41 @@ class _EPDispatch:
         with torch.no_grad():
             recv_rows, recv_weights = _exchange_dispatch(*args, fp8=self.fp8, comm_stream=comm_stream)
 
-        def finish() -> tuple[torch.Tensor, torch.Tensor]:
+        def finish() -> tuple[torch.Tensor, torch.Tensor | None]:
             torch.cuda.current_stream(rows.device).wait_stream(comm_stream)
             decoded = _unpack_fp8_rows(recv_rows, rows.size(1), rows.dtype) if self.fp8 else recv_rows
-            return _DispatchAllToAll.apply(*args, self.fp8, self.fp8_combine, (decoded, recv_weights))
+            result: tuple[torch.Tensor, torch.Tensor | None] = _DispatchAllToAll.apply(
+                *args, self.fp8, self.fp8_combine, (decoded, recv_weights)
+            )
+            return result
 
         return finish
 
     def run_local(
         self,
-        dispatched: tuple[torch.Tensor, torch.Tensor],
+        dispatched: tuple[torch.Tensor, torch.Tensor | None],
         run_local: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         received, weights = dispatched
         routed, layout = _gather_routes(received, self.recv_indices)
         local_out = run_local(routed, self.recv_expert_ids)
-        return _WeightedPreCombine.apply(
+        if weights is None:
+            return local_out
+        combined: torch.Tensor = _WeightedPreCombine.apply(
             local_out, weights.index_select(0, self.local_order), self.recv_indices, received.size(0), layout
         )
+        return combined
 
     def start_combine(
         self, combined: torch.Tensor, comm_stream: torch.cuda.Stream | None
     ) -> Callable[[], torch.Tensor]:
-        args = (combined, self.recv_unique_splits, self.send_unique_splits, self.group, self.fp8, self.fp8_combine)
+        if self.return_routes:
+            # Undo the stable expert sort to restore each sender's route order.
+            combined = torch.empty_like(combined).index_copy_(0, self.local_order, combined)
+            send_splits, recv_splits = self.recv_route_splits, self.send_route_splits
+        else:
+            send_splits, recv_splits = self.recv_unique_splits, self.send_unique_splits
+        args = (combined, send_splits, recv_splits, self.group, self.fp8, self.fp8_combine)
         if comm_stream is None:
             returned = _CombineAllToAll.apply(*args)
             return lambda: self._accumulate(returned)
@@ -676,8 +750,8 @@ class _EPDispatch:
             send = combined.to(torch.bfloat16) if self.fp8 and not self.fp8_combine else combined
             recv = _all_to_all_rows(
                 send,
-                self.send_unique_splits,
-                self.recv_unique_splits,
+                recv_splits,
+                send_splits,
                 self.group,
                 fp8=self.fp8_combine,
                 comm_stream=comm_stream,
@@ -695,6 +769,13 @@ class _EPDispatch:
         return finish
 
     def _accumulate(self, returned: torch.Tensor) -> torch.Tensor:
+        if self.weights is None:
+            return returned
+        if self.slot_layout is not None:
+            combined: torch.Tensor = _WeightedPreCombine.apply(
+                returned, self.weights, self.token_indices, self.hidden_states.size(0), self.slot_layout, True
+            )
+            return combined
         output = torch.zeros_like(self.hidden_states, dtype=self.weights.dtype)
         return output.index_add_(0, self.unique_tokens, returned.to(output.dtype)).to(self.hidden_states.dtype)
 
@@ -716,22 +797,17 @@ def _dispatch_experts(
 ) -> torch.Tensor:
     """Dispatch unique token rows per EP rank or subgroup and combine their contributions."""
     ep_size = get_pg_size(ep_group)
+    routes = _topk_routes(
+        hidden_states,
+        top_k_index,
+        top_k_weights,
+        local_num_experts * ep_size,
+        local=ep_size == 1,
+        expert_weight_only=expert_weight_only,
+    )
     if ep_size == 1:
-        layout: tuple[torch.Tensor, torch.Tensor] | None
-        if expert_weight_only:
-            # Invert the expert sort to match cuTile's FP32 fused multiply-add in top-k slot order.
-            top_k = top_k_index.size(1)
-            expert_ids, slots = top_k_index.flatten().sort(stable=True)
-            token_indices = slots // top_k
-            weights = top_k_weights.flatten().index_select(0, slots)
-            offsets = torch.arange(hidden_states.size(0) + 1, device=slots.device, dtype=torch.int32) * top_k
-            layout = (slots.argsort(), offsets)
-            routed = _GatherRoutes.apply(hidden_states, token_indices, *layout)
-        else:
-            expert_ids, token_indices, weights = _topk_routes(
-                hidden_states, top_k_index, top_k_weights, local_num_experts, local=True
-            )
-            routed, layout = _gather_routes(hidden_states, token_indices)
+        expert_ids, token_indices, weights, layout = routes
+        routed, layout = _gather_routes(hidden_states, token_indices, layout)
         # Keep a fixed route count. Zero the sorted sentinel tail before quantization
         # so even a completely masked token cannot affect the activation scale.
         masked = expert_ids == local_num_experts
@@ -746,7 +822,7 @@ def _dispatch_experts(
     assert ep_group is not None
     dispatch = _EPDispatch(
         hidden_states,
-        *_topk_routes(hidden_states, top_k_index, top_k_weights, local_num_experts * ep_size),
+        *routes,
         experts_per_peer=local_num_experts * get_pg_size(intra_group),
         group=inter_group if inter_group is not None else ep_group,
         fp8=fp8,
@@ -763,13 +839,12 @@ def _dispatch_experts(
         combined = dispatch.run_local(dispatched, run_local)
     else:
         received, received_weights = dispatched
-        # The inter-group receiver is the token owner for a second deduplicated
-        # exchange. Apply the original route weights only on the expert rank.
+        # The inter-group receiver owns the second deduplicated exchange.
         intra_dispatch = _EPDispatch(
             received,
             dispatch.recv_expert_ids,
             dispatch.recv_indices,
-            received_weights.index_select(0, dispatch.local_order),
+            received_weights.index_select(0, dispatch.local_order) if received_weights is not None else None,
             experts_per_peer=local_num_experts,
             group=intra_group,
             fp8=fp8,
@@ -891,7 +966,9 @@ class _Rwkv7sEPExperts(torch.nn.Module):
         plans = [
             _EPDispatch(
                 rows,
-                *_topk_routes(rows, ids, w, self.local_num_experts * group.size()),
+                *_topk_routes(
+                    rows, ids, w, self.local_num_experts * group.size(), expert_weight_only=self.expert_weight_only
+                ),
                 experts_per_peer=self.local_num_experts,
                 group=group,
                 fp8=self.ep_all_to_all_fp8,
@@ -1266,11 +1343,14 @@ class _PrepackedNVFP4GroupedFn(torch.autograd.Function):
         return dx, dw, None, None, None, None, None
 
 
-def _weight_only_experts(weight: torch.Tensor, precision: RWKV7SLowPrecisionMode) -> tuple[torch.Tensor, torch.Tensor]:
-    """Decode irwkv expert codes for BF16 GEMM, leaving global scales for the FP32 accumulator."""
+_WeightOnlyPack = tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
+
+
+def _pack_weight_only_experts(weight: torch.Tensor, precision: RWKV7SLowPrecisionMode) -> _WeightOnlyPack:
+    """Pack the same BF16 expert matrices as the inference weight sync."""
     if precision == "fp8":
         q, scale = _quantize_expert_fp8(weight)
-        return q.bfloat16(), scale[:, None]
+        return q, None, scale[:, None]
 
     # Match irwkv's order of operations. Taking the reciprocal of amax / 2688
     # instead can change a block's E4M3 code at a rounding boundary.
@@ -1280,11 +1360,10 @@ def _weight_only_experts(weight: torch.Tensor, precision: RWKV7SLowPrecisionMode
     packed, sf = _flashinfer_op("scaled_fp4_grouped_quantize")(weight.contiguous(), lengths, gs)
     # Undo FlashInfer's masked GEMM layout and 128x4 scale swizzle. E2M1
     # times E4M3 fits exactly in BF16. Only the per-expert scale must wait.
-    packed = packed.permute(2, 0, 1).view(e * n, k // 2)
+    packed = packed.permute(2, 0, 1).view(e, n, k // 2)
     sf = sf.permute(5, 2, 1, 0, 4, 3).view(torch.uint8).reshape(e, sf.size(2) * 128, sf.size(4) * 4)
     blocks = sf[:, :n, : k // 16].contiguous().view(e * n, k // 16)
-    decoded = _flashinfer_op("nvfp4_kv_dequantize")(packed, blocks, gs.new_ones(1))
-    return decoded.view_as(weight), gs.reciprocal()[:, None]
+    return packed, blocks, gs.reciprocal()[:, None]
 
 
 def _quantize_expert_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1331,23 +1410,27 @@ class _GroupedFP8Fn(torch.autograd.Function):
 
 def _weight_only_mm(
     x: torch.Tensor,
-    weight: torch.Tensor,
+    pack: _WeightOnlyPack,
     indptr: torch.Tensor,
     expert_ids: torch.Tensor,
-    precision: RWKV7SLowPrecisionMode,
     *,
     transpose: bool = False,
 ) -> torch.Tensor:
     from megatron.bridge.peft.rwkv7 import _grouped_bf16
 
-    decoded, scale = _weight_only_experts(weight, precision)
+    codes, blocks, scale = pack
+    if blocks is None:
+        decoded = codes.bfloat16()
+    else:
+        decoded = _flashinfer_op("nvfp4_kv_dequantize")(codes.flatten(0, 1), blocks, scale.new_ones(1))
+        decoded = decoded.view(*codes.shape[:2], -1)
     out: torch.Tensor = _grouped_bf16(x, decoded.mT if transpose else decoded, indptr, out_dtype=torch.float32)
     # cuTile W4A16 and W8A16 scale the FP32 accumulator before rounding each GEMM output to BF16.
     return out.mul_(scale.index_select(0, expert_ids)).bfloat16()
 
 
 class _GroupedWeightOnlyFn(torch.autograd.Function):
-    """Keep only master and adapter references for replay. Quantization has an identity weight gradient."""
+    """Replay the same packed codes for dX and apply a straight-through weight gradient."""
 
     @staticmethod
     def forward(
@@ -1356,40 +1439,39 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
         master: torch.Tensor,
         indptr: torch.Tensor,
         expert_ids: torch.Tensor,
-        precision: RWKV7SLowPrecisionMode,
-        group: dist.ProcessGroup | None,
+        pack: _WeightOnlyPack,
         a: torch.Tensor | None,
         b: torch.Tensor | None,
         use_nora: bool,
         scaling: float,
     ) -> torch.Tensor:
-        from megatron.bridge.peft.rwkv7 import _merge_expert_weights
-
-        ctx.save_for_backward(x if master.requires_grad or a is not None else None, master, indptr, expert_ids, a, b)
-        ctx.precision, ctx.group, ctx.use_nora, ctx.scaling = precision, group, use_nora, scaling
-        weight = _gather_master_rows(master, group)
-        if a is not None and b is not None:
-            weight = _merge_expert_weights(weight, a, b, use_nora=use_nora, scaling=scaling)
-        return _weight_only_mm(x, weight, indptr, expert_ids, precision)
+        ctx.save_for_backward(x if master.requires_grad or a is not None else None, indptr, expert_ids, a, b, *pack)
+        ctx.use_nora, ctx.scaling = use_nora, scaling
+        return _weight_only_mm(x, pack, indptr, expert_ids)
 
     @staticmethod
     def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
-        from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad, _merge_expert_weights
+        from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad, _normalize_nora_a
 
-        x, master, indptr, expert_ids, a, b = ctx.saved_tensors
-        dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
+        x, indptr, expert_ids, a, b, codes, blocks, scale = ctx.saved_tensors
         dx = da = db = None
-        weight = _gather_master_rows(master, ctx.group)
-        if a is not None:
-            with torch.enable_grad():
-                a = a.detach().requires_grad_()
-                b = b.detach().requires_grad_()
-                weight = _merge_expert_weights(weight, a, b, use_nora=ctx.use_nora, scaling=ctx.scaling)
-            da, db = torch.autograd.grad(weight, (a, b), dw)
         if ctx.needs_input_grad[0]:
-            # Transpose the forward codes, never quantize a transposed master.
-            dx = _weight_only_mm(grad, weight, indptr, expert_ids, ctx.precision, transpose=True)
-        return dx, dw if ctx.needs_input_grad[1] else None, None, None, None, None, da, db, None, None
+            dx = _weight_only_mm(grad, (codes, blocks, scale), indptr, expert_ids, transpose=True)
+        dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
+        if a is not None:
+            # Differentiate B @ A without rebuilding the full merged bank.
+            assert dw is not None
+            with torch.autocast(grad.device.type, enabled=False):
+                d = dw.float().mul_(ctx.scaling)
+                da = torch.bmm(b.float().mT, d)
+                a = a.detach().float()
+                if ctx.use_nora:
+                    with torch.enable_grad():
+                        normalized = _normalize_nora_a(a.requires_grad_())
+                    (da,) = torch.autograd.grad(normalized, a, da)
+                    a = normalized.detach()
+                db = torch.bmm(d, a.mT)
+        return dx, dw if ctx.needs_input_grad[1] else None, None, None, None, da, db, None, None
 
 
 class _GroupedBF16Fn(torch.autograd.Function):
@@ -1435,6 +1517,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
         self.up_precision = up_precision
         self.down_precision = down_precision
         self.expert_weight_only = expert_weight_only
+        self._weight_only_cache: dict[str, tuple[_WeightVersions, _WeightOnlyPack]] = {}
         _init_frozen_master(
             self,
             ("up_proj", "down_proj"),
@@ -1458,7 +1541,10 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
     @torch.no_grad()
     def refresh_nvfp4_cache(self, projection: str | None = None) -> None:
         """Gather frozen execution weights after loading or merging the local master shard."""
-        if self.expert_weight_only or not self.prepack_frozen_weights:
+        if self.expert_weight_only:
+            self._weight_only_cache.clear()
+            return
+        if not self.prepack_frozen_weights:
             return
         for name in ("up", "down") if projection is None else (projection,):
             weight = getattr(self, f"{name}_proj")
@@ -1488,6 +1574,25 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             merge(weight, lora.delta_weight(first + i))
         self.refresh_nvfp4_cache(name)
 
+    def _weight_only_pack(self, name: str, master: torch.Tensor, lora: _RWKV7SGroupedLoRA | None) -> _WeightOnlyPack:
+        from megatron.bridge.peft.rwkv7 import _merge_expert_weights, _weight_versions
+
+        key = _weight_versions(master) if lora is None else _weight_versions(master, lora.lora_A, lora.lora_B)
+        cached = self._weight_only_cache.get(name)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        # A rollout can populate the cache under inference_mode before training
+        # saves these tensors for backward. Keep only packed codes across calls.
+        with torch.inference_mode(False), torch.no_grad():
+            weight = _gather_master_rows(master, self.master_group)
+            if lora is not None:
+                weight = _merge_expert_weights(
+                    weight, lora.lora_A, lora.lora_B, use_nora=lora.use_nora, scaling=lora.scaling
+                )
+            pack = _pack_weight_only_experts(weight, getattr(self, f"{name}_precision"))
+        self._weight_only_cache[name] = (key, pack)
+        return pack
+
     def _run_local(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
         supported = _sm120(routed.device) and routed.dtype == torch.bfloat16 and triton is not None
         if self.up_precision == self.down_precision == "bf16":
@@ -1513,16 +1618,16 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             precision = getattr(self, f"{name}_precision")
             lora = self.up_lora if name == "up" else self.down_lora
             if self.expert_weight_only:
+                if lora is not None and not lora._adapter_enabled:
+                    lora = None
+                pack = self._weight_only_pack(name, weight, lora)
                 factors = (
                     (lora.lora_A, lora.lora_B, lora.use_nora, lora.scaling)
-                    if lora is not None and lora._adapter_enabled
+                    if lora is not None
                     else (None, None, False, 1.0)
                 )
-                result: torch.Tensor = _GroupedWeightOnlyFn.apply(
-                    x, weight, indptr, expert_ids, precision, self.master_group, *factors
-                )
-                # ReLU² and route weighting both operate on the rounded values in FP32.
-                return result.float()
+                result: torch.Tensor = _GroupedWeightOnlyFn.apply(x, weight, indptr, expert_ids, pack, *factors)
+                return result.float() if name == "up" else result
             if precision in ("nvfp4_mixed", "nvfp4_all"):
                 if not self._uses_nvfp4(name):
                     raise RuntimeError(
@@ -1661,6 +1766,9 @@ def _replace_with_te_projections(
     precision = model_config.low_precision_mode
     edge_precision: RWKV7SLowPrecisionMode = "fp8" if precision == "nvfp4_mixed" else precision
     dense_precision: RWKV7SLowPrecisionMode = "bf16" if model_config.expert_weight_only else edge_precision
+    if model_config.expert_weight_only:
+        # Keep the native head for fused CE and SAPO unless RWKV7SLoRA targets it.
+        hf_model.lm_head._rwkv7s_weight_only = True
     copy_weights = model_config.perform_initialization
     use_flashinfer = model_config.resolved_use_flashinfer_grouped_experts()
     use_te = model_config.use_te_projections and _TELinearBase is not torch.nn.Module
@@ -1684,6 +1792,9 @@ def _replace_with_te_projections(
         linear = getattr(parent, attr)
         if not isinstance(linear, torch.nn.Linear) or linear.bias is not None:
             raise ValueError(f"Expected bias-free nn.Linear for TE projection '{attr}', got {type(linear).__name__}.")
+        if model_config.expert_weight_only:
+            setattr(parent, attr, _FlashRWKV7SLinear(linear))
+            return
         if use_flashinfer and model_config.prepack_frozen_weights and precision == "nvfp4_all":
             setattr(parent, attr, _FlashInferNVFP4Linear(linear, **master_options))
             return
@@ -1843,6 +1954,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             raise ValueError("router_bias_update_rate must be nonnegative.")
         model_config.validate_low_precision()
 
+        self.expert_weight_only = model_config.expert_weight_only
         self.ep_size = model_config.expert_model_parallel_size
         self.pg_collection = pg_collection
         subgroup_size = model_config.resolved_ep_hierarchical_group_size(self.ep_size)
@@ -1942,9 +2054,32 @@ class RWKV7SModel(_RWKV7ReplicaBase):
 
     def refresh_cache(self) -> None:
         """Repack frozen projections after in-place HF import or Megatron weight refit."""
+        from megatron.bridge.peft.rwkv7 import _RWKV7LoRALinear
+
         for module in self.hf.modules():
             if isinstance(module, (_FlashInferNVFP4Linear, _FlashInferNVFP4Experts)):
                 module.refresh_nvfp4_cache()
+            elif isinstance(module, _RWKV7LoRALinear):
+                module._merged_weight_cache = None
+
+    def _invalidate_updated_weights(self) -> None:
+        from megatron.bridge.peft.rwkv7 import _RWKV7LoRALinear
+
+        if isinstance(self.hf.lm_head, _RWKV7LoRALinear):
+            self.hf.lm_head._merged_weight_cache = None
+        for layer in self.hf.model.layers:
+            experts = layer.mlp.experts
+            if (
+                experts.up_proj.requires_grad
+                or experts.down_proj.requires_grad
+                or experts.up_lora is not None
+                or experts.down_lora is not None
+            ):
+                experts._weight_only_cache.clear()
+            attn, shared = layer.linear_attn, layer.mlp.shared_experts
+            for proj in (attn.r_proj, attn.k_proj, attn.v_proj, attn.o_proj, shared.up_proj, shared.down_proj):
+                if isinstance(proj, _RWKV7LoRALinear):
+                    proj._merged_weight_cache = None
 
     def sharded_state_dict(
         self,
@@ -2048,6 +2183,13 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         from megatron.bridge.peft.rwkv7 import _RWKV7SGroupedLoRA
 
         super().merge_lora()
+        head = self.hf.lm_head
+        if isinstance(head, _FlashRWKV7SLinear):
+            # The native head can use fused CE again after the factors are removed.
+            self.hf.lm_head = torch.nn.Linear(head.in_features, head.out_features, bias=False, device="meta")
+            self.hf.lm_head.weight = head.weight
+            self.hf.lm_head._rwkv7s_weight_only = True
+            self.hf.lm_head.train(head.training)
         for layer in self.hf.model.layers:
             experts = layer.mlp.experts
             for name in ("up", "down"):
@@ -2059,7 +2201,11 @@ class RWKV7SModel(_RWKV7ReplicaBase):
 
     @torch.no_grad()
     def update_router_bias(self, dp_group: dist.ProcessGroup | None = None, *, apply_update: bool = True) -> None:
-        """Apply aux-loss-free sign update to FP32 ``e_score_correction_bias`` buffers."""
+        """Finalize an optimizer step and apply the aux-loss-free router bias update."""
+        # MCore writes flat parameter buffers without incrementing the individual
+        # tensors' version counters. This hook runs after the step even at rate 0.
+        if apply_update and self.expert_weight_only:
+            self._invalidate_updated_weights()
         if self.router_bias_update_rate <= 0:
             return
         if not apply_update:
@@ -2088,8 +2234,21 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             layer.mlp.gate.e_score_correction_bias.add_(self.router_bias_update_rate * violation.sign())
             self._router_expert_counts[idx] = None
 
+    def _uses_merged_head(self) -> bool:
+        head = self.hf.lm_head
+        return isinstance(getattr(head, "base_layer", head), _FlashRWKV7SLinear)
+
     def _head_loss(self, hidden: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        losses: torch.Tensor = super()._head_loss(hidden, labels)
+        if self._uses_merged_head():
+            # Keep the low-rank backward and bound the FP32 vocabulary workspace.
+            targets = labels.reshape(-1)
+
+            def token_loss(logits: torch.Tensor, start: int, end: int) -> torch.Tensor:
+                return F.cross_entropy(logits, targets[start:end], reduction="none")
+
+            losses = self._head_readout(hidden, token_loss)
+        else:
+            losses = super()._head_loss(hidden, labels)
         if self.head_metrics_eos_id is not None and not _RECOMPUTING.get():
             self._accumulate_head_metrics(hidden, labels, losses, self.head_metrics_eos_id)
         return losses
@@ -2102,9 +2261,19 @@ class RWKV7SModel(_RWKV7ReplicaBase):
 
         spec = flash_rwkv2_linear_spec(self.hf.lm_head)
         if spec is None:
-            raise ValueError("RWKV7S head metrics require a FlashRWKV2-compatible LM head.")
-        weight, a, b, scale, nora = spec
-        flash = load_flash_rwkv2()
+            if not self._uses_merged_head():
+                raise ValueError("RWKV7S head metrics require a FlashRWKV2-compatible LM head.")
+            project = self.hf.lm_head
+        else:
+            weight, a, b, scale, nora = spec
+            project = partial(
+                load_flash_rwkv2().pretrain_head_linear_bf16,
+                weight=weight,
+                lora_a=a,
+                lora_b=b,
+                lora_scale=scale,
+                use_nora=nora,
+            )
         targets = labels.reshape(-1)
         valid = targets != -100
         eos = valid & (targets == eos_id)
@@ -2122,9 +2291,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         rows = hidden.reshape(-1, hidden.size(-1))
         for start in range(0, targets.numel(), chunk_rows):
             band = slice(start, start + chunk_rows)
-            log_probs = flash.pretrain_head_linear_bf16(
-                rows[band].contiguous(), weight, lora_a=a, lora_b=b, lora_scale=scale, use_nora=nora
-            ).log_softmax(-1)
+            log_probs = project(rows[band].contiguous()).log_softmax(-1)
             top, predicted = log_probs.max(-1)
             correct = predicted == targets[band]
             entropy = -log_probs.exp().mul_(log_probs).sum(-1)
@@ -2240,38 +2407,37 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             if labels is not None:
                 return self._head_loss(backbone().last_hidden_state, labels)
 
-            # Mirror HF's projection selection without computing AutoDeco sampling controls.
-            from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec
-
-            spec = flash_rwkv2_linear_spec(self.hf.lm_head)
-            unfused = spec is None or not self.hf.model._supports_fused_projections(
-                training=self.hf.training or torch.is_grad_enabled()
-            )
             with torch.no_grad() if self.hf.config.train_autodeco else nullcontext():
-                hidden = backbone(_use_unfused_projections=unfused).last_hidden_state
+                return self._head_readout(backbone().last_hidden_state, head_chunk_fn)
 
-                # Preserve custom HF projection overrides such as SAPO.
-                project = self.hf._project_lm_head
-                if head_chunk_fn is None:
-                    logits: torch.Tensor = project(hidden, spec, unfused)
-                    return logits.float()
+    def _head_readout(
+        self, hidden: torch.Tensor, head_chunk_fn: Callable[[torch.Tensor, int, int], torch.Tensor] | None
+    ) -> torch.Tensor:
+        from transformers.integrations.flash_rwkv2 import flash_rwkv2_linear_spec
 
-                def readout(rows: torch.Tensor, start: int, end: int) -> torch.Tensor:
-                    # A slice returned by the callback would retain the full vocabulary storage.
-                    return head_chunk_fn(project(rows, spec, unfused).float(), start, end).clone()
+        # Select the FP32 head independently of the backbone and preserve SAPO overrides.
+        spec = flash_rwkv2_linear_spec(self.hf.lm_head)
+        project = self.hf._project_lm_head
+        if head_chunk_fn is None:
+            logits: torch.Tensor = project(hidden, spec, spec is None)
+            return logits.float()
 
-                chunks = []
-                rows = hidden.flatten(0, 1)
-                chunk_size = self.head_chunk_size or 128
-                for start in range(0, len(rows), chunk_size):
-                    end = min(start + chunk_size, len(rows))
-                    chunk_args = (rows[start:end], start, end)
-                    if torch.is_grad_enabled():
-                        chunks.append(checkpoint(readout, *chunk_args, use_reentrant=False))
-                    else:
-                        chunks.append(readout(*chunk_args))
-                selected = torch.cat(chunks)
-                return selected.reshape(*hidden.shape[:2], *selected.shape[1:])
+        def readout(rows: torch.Tensor, start: int, end: int) -> torch.Tensor:
+            # A slice returned by the callback would retain the full vocabulary storage.
+            return head_chunk_fn(project(rows, spec, spec is None).float(), start, end).clone()
+
+        chunks = []
+        rows = hidden.flatten(0, 1)
+        chunk_size = self.head_chunk_size or 128
+        for start in range(0, len(rows), chunk_size):
+            end = min(start + chunk_size, len(rows))
+            chunk_args = (rows[start:end], start, end)
+            if torch.is_grad_enabled():
+                chunks.append(checkpoint(readout, *chunk_args, use_reentrant=False))
+            else:
+                chunks.append(readout(*chunk_args))
+        selected = torch.cat(chunks)
+        return selected.reshape(*hidden.shape[:2], *selected.shape[1:])
 
     @staticmethod
     def _broadcast_scalar_loss(
