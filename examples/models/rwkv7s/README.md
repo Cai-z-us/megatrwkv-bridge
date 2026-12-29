@@ -59,8 +59,10 @@ Bridge merges LoRA and NoRA deltas in FP32 and rounds once to BF16 for
 both training and HF export. Only W8A16 and W4A16 experts then undergo
 quantization. A full, unadapted BF16 expert bank uses its master weights
 directly. Microbatches and checkpoint replay reuse the merged projections
-and packed expert codes. The FP32 LM head preserves FP32 upstream gradients
-through both low-rank contractions.
+and packed expert codes. When LoRA targets `lm_head`, all readout and
+state-passing chunks in a forward pass share FP32 factors. Their gradients
+accumulate in FP32 before a single conversion to the parameter dtype.
+The input gradient reuses one FP32 copy of the merged head during backward.
 
 Estimated execution cache size per rank for the 32-layer 34.6B model
 with adapters on all six dense projections and both routed projections
@@ -178,6 +180,8 @@ runners on SM12x and require a working `tileiras` compiler.
 `test_rwkv7s_weight_only_inference_after_optimizer_step` runs two AdamW
 updates in BF16 and mixed NVFP4 modes, reloads the merged HF export and
 compares router slots, weights and logits before and after CPU offload.
+The BF16 case also trains a chunked NoRA `lm_head` and runs the exported
+experts through `CuTileBf16Config` with `ReLU2`.
 
 ```bash
 timeout 300s uv run --no-sync python -m pytest tests/unit_tests/models/test_rwkv7s.py -q

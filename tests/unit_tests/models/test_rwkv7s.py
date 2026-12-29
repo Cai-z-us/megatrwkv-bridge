@@ -1239,7 +1239,7 @@ def test_weight_only_dense_adapter_step_and_export(hf_config: Rwkv7sConfig, use_
 @pytest.mark.parametrize("use_nora", [False, True])
 @pytest.mark.parametrize("autocast", [False, True])
 def test_weight_only_head_adapter_fp32_gradients(hf_config: Rwkv7sConfig, use_nora: bool, autocast: bool) -> None:
-    cfg = replace(_native_bf16_config(hf_config), expert_weight_only=True)
+    cfg = replace(_native_bf16_config(hf_config), expert_weight_only=True, head_chunk_size=1, checkpoint_infctx=True)
     model = RWKV7SModel(cfg, None)
     RWKV7SLoRA(dim=2, alpha=2, use_nora=use_nora, target_modules=["lm_head"])(model)
     head = model.hf.lm_head
@@ -1251,20 +1251,37 @@ def test_weight_only_head_adapter_fp32_gradients(hf_config: Rwkv7sConfig, use_no
         if use_nora:
             # Close normalized columns expose premature rounding of the effective A.
             a[:, :2] = torch.tensor([[1, 1], [1, 1 + 2**-7]])
+        else:
+            # Cancel the adapter so cross entropy gives column 0 a gradient of 1 / vocab_size.
+            head.weight.zero_()
+            head.weight[0, 0] = -1
+    # Two batch rows keep token_loss chunked even within a single infctx step.
+    tokens = torch.ones(2, 2, dtype=torch.long)
     hidden = torch.zeros(2, hf_config.hidden_size, dtype=torch.bfloat16)
     hidden[:, 0], hidden[:, 1] = 1, -1
-    dy = torch.zeros(2, hf_config.vocab_size)
-    dy[:, 0] = torch.tensor([0.5 + 2**-10, -0.5])
+    dy = torch.tensor([[0.5 + 2**-10, -0.5], [0.25, -0.25]])
 
-    with torch.autocast("cpu", enabled=autocast):
-        da, db = torch.autograd.grad(head(hidden), (a, b), dy)
+    def backbone(input_ids: torch.Tensor, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(last_hidden_state=hidden[input_ids])
+
+    with (
+        patch.object(model.hf.model, "forward", side_effect=backbone),
+        torch.autocast("cpu", enabled=autocast),
+    ):
+        selected = model(tokens, head_chunk_fn=lambda logits, start, end: logits[:, 0])
+        da, db = torch.autograd.grad(selected, (a, b), dy)
+        if not use_nora:
+            assert da[0, 0] == db[0, 0] == 2**-10
+            for chunk_size in (0, 1):
+                model.infctx_chunk_size = chunk_size
+                losses = model(tokens, labels=tokens, rosa_ids=tokens)
+                da_loss, db_loss = torch.autograd.grad(losses, (a, b), dy * hf_config.vocab_size)
+                assert da_loss[0, 0] == db_loss[0, 0] == 2**-10
 
     effective_a = a.float()
     if use_nora:
         effective_a = effective_a / (effective_a.norm(dim=0, keepdim=True) + 1e-6)
-    else:
-        assert da[0, 0] == db[0, 0] == 2**-10
-    update = F.linear(F.linear(hidden.float(), effective_a), b.float())
+    update = F.linear(F.linear(hidden[tokens].float(), effective_a), b.float())[..., 0]
     torch.testing.assert_close((da, db), torch.autograd.grad(update, (a, b), dy), rtol=0, atol=0)
 
 
@@ -1298,6 +1315,9 @@ def test_weight_only_head_adapter_step_and_export(hf_config: Rwkv7sConfig) -> No
         torch.testing.assert_close(model(tokens), expected, rtol=0, atol=0)
         selected = model(tokens, head_chunk_fn=lambda logits, start, end: logits[:, :3])
         torch.testing.assert_close(selected, expected[..., :3], rtol=0, atol=0)
+        dy = torch.randn_like(selected)
+        dx = torch.autograd.grad(selected, hidden, dy)[0]
+        torch.testing.assert_close(dx, torch.autograd.grad(expected[..., :3], hidden, dy)[0], rtol=0, atol=0)
         model.head_metrics_eos_id = 0
         losses = model(tokens, labels=tokens)
         torch.testing.assert_close(losses, F.cross_entropy(expected.transpose(1, 2), tokens, reduction="none"))

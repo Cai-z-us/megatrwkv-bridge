@@ -507,12 +507,14 @@ def test_rwkv7s_te_lora_optimizer_and_exports(tmp_path, mode, use_nora):
 
 def _cutile_weight_only(
     x: torch.Tensor, *, ids: torch.Tensor, routes: torch.Tensor, up: torch.Tensor, down: torch.Tensor, precision: str
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the inference backend on independently packed HF exports."""
     from flashinfer import fp4_quantize
     from flashinfer import fused_moe as moe
 
     def pack(weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if precision == "bf16":
+            return (weight,)
         amax = weight.float().abs().amax(dim=(1, 2)).clamp_min(1e-12)
         if precision == "fp8":
             scale = amax / 448
@@ -542,10 +544,6 @@ def _cutile_weight_only(
     )
     layer = moe.MoELayer(config, device=x.device)
     inputs = moe.MoEActivationPack(x, None, ids.int().contiguous(), routes)
-    if precision == "bf16":
-        # irwkv stores the BF16 checkpoint as transposed views over contiguous cuTile matrices.
-        weights = {"w1": up.mT.contiguous(), "w2": down.mT.contiguous()}
-        return layer(inputs, moe.MoEWeightPack({"cutile_bf16": weights})), None
     view = backend.prepare_weights(
         *pack(up),
         *pack(down),
@@ -556,7 +554,7 @@ def _cutile_weight_only(
     )
     runner = layer.runners[0]
     out = layer(inputs, moe.MoEWeightPack({runner.backend_key: view}))
-    # The ungated cuTile runners store the down-projection input in token/slot order.
+    # At these small batch sizes all three cuTile runners keep activations in token/slot order.
     activated = runner._workspace.activation_out[: ids.numel()]
     return out, activated.view(*ids.shape, intermediate)
 
@@ -591,7 +589,8 @@ def test_rwkv7s_weight_only_projection_batch_boundary() -> None:
 
 
 @pytest.mark.parametrize(
-    ("mode", "use_nora"), [("fp8", None), ("fp8", False), ("nvfp4_mixed", None), ("nvfp4_mixed", True)]
+    ("mode", "use_nora"),
+    [("bf16", None), ("fp8", None), ("fp8", False), ("nvfp4_mixed", None), ("nvfp4_mixed", True)],
 )
 def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
     from megatron.bridge.training.model_load_save import temporary_distributed_context
@@ -644,7 +643,6 @@ def test_rwkv7s_expert_weight_only(mode: str, use_nora: bool | None) -> None:
                 down=exported[f"{prefix}.down_proj"],
                 precision="fp8" if i == 0 else mode,
             )
-            assert hidden is not None
             torch.testing.assert_close(bank(batch, ids, weights), expected, rtol=0, atol=0)
             torch.testing.assert_close(actual, expected[: x.size(0)], rtol=0, atol=0)
             down_grad = torch.zeros_like(bank.down_proj)
@@ -693,7 +691,11 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
     )
     model = RWKV7SModel(cfg, None).cuda().train()
     _perturb_zero_init_weights(model)
-    RWKV7SLoRA(dim=8, alpha=16, expert_dim=8, expert_alpha=16, use_nora=True, train_router=True)(model)
+    peft = RWKV7SLoRA(dim=8, alpha=16, expert_dim=8, expert_alpha=16, use_nora=True, train_router=True)
+    if mode == "bf16":
+        peft.target_modules.append("lm_head")
+        model.head_chunk_size = 24
+    peft(model)
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=1e-3)
     tokens = torch.randint(config.vocab_size, (1, 48), device="cuda")

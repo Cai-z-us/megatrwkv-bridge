@@ -6,7 +6,7 @@
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from itertools import accumulate
 from typing import Any, Self, cast
 from zlib import crc32
@@ -212,28 +212,38 @@ class _MergedLoRAFactors(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any, output: torch.Tensor, x: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scale: float
+        ctx: Any,
+        output: torch.Tensor,
+        x: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        scale: float,
+        weight: torch.Tensor | None,
+        cast_weight: Callable[[torch.Tensor], torch.Tensor] | None,
     ) -> torch.Tensor:
         if output.dtype != torch.float32:
             a, b = a.to(x.dtype), b.to(x.dtype)
-        ctx.save_for_backward(x, a, b)
+        ctx.save_for_backward(x, a, b, weight)
         ctx.scale = scale
+        ctx.cast_weight = cast_weight
         return output
 
     @staticmethod
     def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
-        x, a, b = ctx.saved_tensors
+        x, a, b, weight = ctx.saved_tensors
         x = x.reshape(-1, x.size(-1))
         dy = grad.reshape(-1, grad.size(-1))
         if ctx.scale != 1.0:
             dy = dy * ctx.scale
-        # The merged FlashRWKV2 projection already computes the complete input gradient.
         if dy.dtype == torch.float32:
-            # FP32 head gradients can cancel across rows. Round only the final factor gradients.
             with torch.autocast(dy.device.type, enabled=False):
+                # The merged weight already includes the adapter scale. Only dA and dB use scaled dy.
+                dx = None
+                if weight is not None:
+                    dx = (grad @ ctx.cast_weight(weight)).to(x.dtype)
                 x = x.float()
-                return grad, None, (dy @ b.float()).T @ x, dy.T @ (x @ a.float().T), None
-        return grad, None, (dy @ b).T @ x, dy.T @ (x @ a.T), None
+                return grad, dx, (dy @ b).T @ x, dy.T @ (x @ a.T), None, None, None
+        return grad, None, (dy @ b).T @ x, dy.T @ (x @ a.T), None, None, None
 
 
 class _RWKV7LoRALinear(Linear):
@@ -256,6 +266,10 @@ class _RWKV7LoRALinear(Linear):
     @property
     def _adapter_enabled(self) -> bool:
         return not self.disable_adapters
+
+    @property
+    def _use_merged_weight(self) -> bool:
+        return self._merge_on_forward and self._adapter_enabled and not self.merged
 
     def enable_adapter_layers(self) -> None:
         """Enable the adapter in fused RWKV projections."""
@@ -281,10 +295,10 @@ class _RWKV7LoRALinear(Linear):
             return super().get_delta_weight(adapter)
         return self.delta_weight(adapter).to(self.get_base_layer().weight.dtype)
 
-    def _project_merged(self, x: torch.Tensor) -> torch.Tensor:
+    def _merged_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         weight = cast(nn.Parameter, self.base_layer.weight)
-        a = cast(nn.Parameter, self.lora_A["default"].weight)
-        b = cast(nn.Parameter, self.lora_B["default"].weight)
+        a = cast(torch.Tensor, self.lora_A["default"].weight)
+        b = cast(torch.Tensor, self.lora_B["default"].weight)
         if self._merged_weight_cache is None or self._merged_weight_cache[0] != _weight_versions(weight, a, b):
             self._merged_weight_cache = None
             # Reuse one rounded copy across microbatches, including activation replay.
@@ -292,16 +306,53 @@ class _RWKV7LoRALinear(Linear):
                 merged = self.delta_weight().add_(weight).to(weight.dtype)
             # The gather callback can replace storage or bump a factor's version.
             self._merged_weight_cache = _weight_versions(weight, a, b), merged
-        output: torch.Tensor = self.base_layer(x, weight=self._merged_weight_cache[1])
         if torch.is_grad_enabled():
-            effective_a = _normalize_nora_a(a) if self.use_nora["default"] else a
-            output = _MergedLoRAFactors.apply(output, x, effective_a, b, self.scaling["default"])
+            if self.use_nora["default"]:
+                a = _normalize_nora_a(a)
+            if self.base_layer.output_fp32:
+                a, b = a.float(), b.float()
+        merged = self._merged_weight_cache[1]
+        if self.base_layer.output_fp32 and merged.device.type == "cpu":
+            # The CPU reference uses FP32 linear. Convert once for all chunks.
+            merged = merged.float()
+        return merged, a, b
+
+    def _project_merged(
+        self,
+        x: torch.Tensor,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        cast_weight: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        weight, a, b = weights
+        input_weight = weight if cast_weight is not None and x.requires_grad else None
+        output: torch.Tensor = self.base_layer(x.detach() if input_weight is not None else x, weight=weight)
+        if torch.is_grad_enabled():
+            output = _MergedLoRAFactors.apply(output, x, a, b, self.scaling["default"], input_weight, cast_weight)
         return output
+
+    def _merged_head_projection(self) -> Callable[[torch.Tensor], torch.Tensor]:
+        # Share FP32 factor nodes across all readout and state checkpoints. FlashRWKV2's
+        # single-projection backward would otherwise cast the whole vocabulary per chunk.
+        weights = self._merged_weights()
+        if not torch.is_grad_enabled():
+            return partial(self._project_merged, weights=weights)
+
+        @cache
+        def cast_weight(weight: torch.Tensor) -> torch.Tensor:
+            # autograd.grad may request only dX and prune the factor branch.
+            torch.autograd.Variable._execution_engine.queue_callback(cast_weight.cache_clear)
+            return weight.float()
+
+        b = weights[2]
+        if b.grad_fn is not None:
+            # Once dB has accumulated, release the FP32 copy even if the loss stays alive.
+            b.grad_fn.register_prehook(lambda grads: cast_weight.cache_clear())
+        return partial(self._project_merged, weights=weights, cast_weight=cast_weight)
 
     def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         """Use normalized A for direct module calls as well as fused execution."""
-        if self._merge_on_forward and self._adapter_enabled and not self.merged:
-            return self._project_merged(x)
+        if self._use_merged_weight:
+            return self._project_merged(x, self._merged_weights())
         if not getattr(self, "use_nora", {}).get("default", False) or self.disable_adapters or self.merged:
             return super().forward(x, *args, **kwargs)
         ensure_params_ready((self.lora_A["default"].weight, self.lora_B["default"].weight))

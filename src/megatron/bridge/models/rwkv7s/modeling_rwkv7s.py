@@ -2296,7 +2296,13 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         head = self.hf.lm_head
         return isinstance(getattr(head, "base_layer", head), _FlashRWKV7SLinear)
 
-    def _head_loss(self, hidden: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    def _head_loss(
+        self,
+        hidden: torch.Tensor,
+        labels: torch.Tensor,
+        *,
+        project: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         if self._uses_merged_head():
             # Keep the low-rank backward and bound the FP32 vocabulary workspace.
             targets = labels.reshape(-1)
@@ -2304,7 +2310,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             def token_loss(logits: torch.Tensor, start: int, end: int) -> torch.Tensor:
                 return F.cross_entropy(logits, targets[start:end], reduction="none")
 
-            losses = self._head_readout(hidden, token_loss)
+            losses = self._head_readout(hidden, token_loss, project=project)
         else:
             losses = super()._head_loss(hidden, labels)
         if self.head_metrics_eos_id is not None and not _RECOMPUTING.get():
@@ -2432,6 +2438,9 @@ class RWKV7SModel(_RWKV7ReplicaBase):
                     rosa_ids = compute_rwkv7s_rosa_ids(input_ids)
                 else:
                     rosa_ids = rosa_ids.to(device=input_ids.device)
+                # Build the differentiable adapter once, outside the state checkpoints too.
+                project = self._head_projection() if self._uses_merged_head() else None
+                forward_chunk = partial(self._forward_chunk, project=project)
                 losses: list[torch.Tensor] = []
                 states: tuple[torch.Tensor, ...] = ()
                 for start in range(0, input_ids.shape[1], self.infctx_chunk_size):
@@ -2444,10 +2453,10 @@ class RWKV7SModel(_RWKV7ReplicaBase):
                     )
                     if self.checkpoint_infctx and torch.is_grad_enabled():
                         loss, *next_states = checkpoint(
-                            self._forward_chunk, *args, use_reentrant=False, context_fn=self._checkpoint_context_fn
+                            forward_chunk, *args, use_reentrant=False, context_fn=self._checkpoint_context_fn
                         )
                     else:
-                        loss, *next_states = self._forward_chunk(*args)
+                        loss, *next_states = forward_chunk(*args)
                     losses.append(loss)
                     states = tuple(state.detach() if self.detach_infctx_state else state for state in next_states)
                 return torch.cat(losses, dim=1)
@@ -2468,19 +2477,34 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             with torch.no_grad() if self.hf.config.train_autodeco else nullcontext():
                 return self._head_readout(backbone().last_hidden_state, head_chunk_fn)
 
-    def _head_readout(
-        self, hidden: torch.Tensor, head_chunk_fn: Callable[[torch.Tensor, int, int], torch.Tensor] | None
-    ) -> torch.Tensor:
+    def _head_projection(self) -> Callable[[torch.Tensor], torch.Tensor]:
+        head = self.hf.lm_head
+        if getattr(head, "_use_merged_weight", False):
+            project = head._merged_head_projection()
+            dtype = self.hf.model.norm.weight.dtype
+            return lambda rows: project(rows.to(dtype))
         # Select the FP32 head independently of the backbone and preserve SAPO overrides.
         spec = self._head_spec()
-        project = self.hf._project_lm_head
+        return lambda rows: self.hf._project_lm_head(rows, spec, spec is None)
+
+    def _head_readout(
+        self,
+        hidden: torch.Tensor,
+        head_chunk_fn: Callable[[torch.Tensor, int, int], torch.Tensor] | None,
+        *,
+        project: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         if head_chunk_fn is None:
-            logits: torch.Tensor = project(hidden, spec, spec is None)
+            spec = self._head_spec()
+            logits: torch.Tensor = self.hf._project_lm_head(hidden, spec, spec is None)
             return logits.float()
 
+        project = self._head_projection() if project is None else project
+
         def readout(rows: torch.Tensor, start: int, end: int) -> torch.Tensor:
+            logits = project(rows)
             # A slice returned by the callback would retain the full vocabulary storage.
-            return head_chunk_fn(project(rows, spec, spec is None).float(), start, end).clone()
+            return head_chunk_fn(logits.float(), start, end).clone()
 
         chunks = []
         rows = hidden.flatten(0, 1)
@@ -2504,8 +2528,13 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         return torch.where(active, scalar_loss.float(), torch.zeros((), device=labels.device, dtype=torch.float32))
 
     def _forward_chunk(
-        self, tokens: torch.Tensor, labels: torch.Tensor, rosa_ids: torch.Tensor, *states: torch.Tensor
-    ) -> tuple:
+        self,
+        tokens: torch.Tensor,
+        labels: torch.Tensor,
+        rosa_ids: torch.Tensor,
+        *states: torch.Tensor,
+        project: Callable[[torch.Tensor], torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, ...]:
         from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sCache
 
         cache = Rwkv7sCache(self.hf.config)
@@ -2515,4 +2544,4 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         next_states = tuple(
             state for index in range(len(self.hf.model.layers)) for state in cache.layer_states(index, hidden)
         )
-        return self._head_loss(hidden, labels), *next_states
+        return self._head_loss(hidden, labels, project=project), *next_states
