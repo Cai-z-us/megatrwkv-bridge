@@ -43,6 +43,21 @@ The HF config must specify `model_type="rwkv7s"` and
   throughout, or `--low-precision-mode bf16` for native BF16 projections.
   Pass `--low-precision-mode bf16 --use-te-projections` for TE with BF16 compute.
 
+### Weight-only routed experts for Unified RL
+
+Set `RWKV7SModelConfig.expert_weight_only=True` to match FlashInfer cuTile
+inference on SM12x. Use `low_precision_mode="fp8"` for W8A16 throughout or
+`"nvfp4_mixed"` for W4A16 in interior layers and W8A16 at the edges.
+This setting selects FlashInfer grouped experts, keeps dense projections
+in BF16 and disables FP8 expert-parallel communication. Bridge merges
+enabled LoRA or NoRA adapters into the expert weights before quantization.
+
+Both projections take BF16 inputs, accumulate in FP32, apply the per-expert
+scale in FP32 and round to BF16. ReLU² runs in FP32 on the rounded up
+projection and returns BF16 input to the down projection. With EP=1,
+Bridge combines the rounded down projections in top-k slot order using
+FP32 fused multiply-add. Distributed EP retains its per-rank reduction.
+
 ## Fused head metrics
 
 Set `model.head_metrics_eos_id` to the EOS token ID before a labeled forward
@@ -126,6 +141,9 @@ bridge.save_hf_pretrained(models, "HF_EXPORT_DIRECTORY")
 ```
 
 ## Tests
+
+The weight-only parity test uses FlashInfer's native cuTile W4A16 and
+W8A16 runners on SM12x and requires a working `tileiras` compiler.
 
 ```bash
 timeout 300s uv run --no-sync python -m pytest tests/unit_tests/models/test_rwkv7s.py -q
