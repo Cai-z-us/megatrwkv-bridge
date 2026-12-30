@@ -581,7 +581,7 @@ class _WeightedPreCombine(torch.autograd.Function):
             return _reduce_routes(local_out, route_weights, order, offsets, fuse_weights=fuse_weights)
         combined = local_out.new_zeros((num_unique, width), dtype=torch.float32)
         if fuse_weights:
-            # Keep the BF16 x FP32 product exact until each FP32 addition, as in cuTile's FMA.
+            # Keep the product exact until each FP32 addition, as in cuTile's FMA.
             assert layout is not None
             order, offsets = layout
             for slot in range(int(offsets.diff().max())):
@@ -1981,7 +1981,8 @@ def _rwkv7s_ep_feed_forward(
             shared_out = shared_experts(flat)
 
         routed_out = experts(flat, topk_indices, topk_weights, run_shared=run_shared)
-    routed_out = routed_out.to(dtype).contiguous()
+    # Preserve FP32 routed updates through DeepEmbed, ROSA and the residual add.
+    routed_out = routed_out.contiguous()
     epilogue_kwargs = {"residual": None if residual is None else residual.contiguous().view(-1, normed.shape[-1])}
     if input_ids is not None:
         epilogue_kwargs.update(
