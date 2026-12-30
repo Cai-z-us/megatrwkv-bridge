@@ -844,7 +844,8 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
     actual = model(tokens)
     assert len(routes) == config.num_hidden_layers
 
-    def infer_mlp(hidden, *, residual, input_ids, rosa_tokens, layer_idx, **kwargs):
+    def infer_mlp(hidden, feed_forward_shift, *, residual, input_ids, rosa_tokens, layer_idx, **kwargs):
+        assert feed_forward_shift is None
         # The HF dense expert path rounds the routed output before its epilogue.
         # Exercise the packed inference epilogue with independently computed FP32 slots.
         mlp = reference.model.layers[layer_idx].mlp
