@@ -637,11 +637,13 @@ class _CombineAllToAll(torch.autograd.Function):
         group: dist.ProcessGroup,
         fp8: bool,
         fp8_combine: bool = False,
+        bf16_grad: bool = False,
         pre_combined: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ctx.group = group
         ctx.fp8 = fp8
         ctx.send_splits, ctx.recv_splits = send_splits, recv_splits
+        ctx.bf16_grad = bf16_grad
         if pre_combined is not None:
             return pre_combined.view_as(pre_combined)
         send = rows.to(torch.bfloat16) if fp8 and not fp8_combine else rows
@@ -649,8 +651,12 @@ class _CombineAllToAll(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
-        grad_rows = _all_to_all_rows(grad_output, ctx.send_splits, ctx.recv_splits, ctx.group, fp8=ctx.fp8)
-        return grad_rows, None, None, None, None, None, None
+        # The token owner has already formed the FP32 router gradient.
+        # Both weight-only backward GEMMs consume BF16 dY. Round it once
+        # before the reverse exchange instead of sending FP32 over PCIe.
+        send = grad_output.bfloat16() if ctx.bf16_grad else grad_output
+        grad_rows = _all_to_all_rows(send, ctx.send_splits, ctx.recv_splits, ctx.group, fp8=ctx.fp8)
+        return grad_rows, None, None, None, None, None, None, None
 
 
 def _topk_routes(
@@ -794,7 +800,7 @@ class _EPDispatch:
             send_splits, recv_splits = self.recv_route_splits, self.send_route_splits
         else:
             send_splits, recv_splits = self.recv_unique_splits, self.send_unique_splits
-        args = (combined, send_splits, recv_splits, self.group, self.fp8, self.fp8_combine)
+        args = (combined, send_splits, recv_splits, self.group, self.fp8, self.fp8_combine, self.return_routes)
         if comm_stream is None:
             returned = _CombineAllToAll.apply(*args)
             return lambda: self._accumulate(returned)
@@ -1522,6 +1528,7 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
         residual: torch.Tensor | None,
         wide: bool,
     ) -> torch.Tensor:
+        ctx.wide_dx = x.dtype == torch.float32
         ctx.save_for_backward(x if master.requires_grad else None, indptr, expert_ids, *pack)
         return _weight_only_mm(x, pack, indptr, expert_ids, residual=residual, wide=wide)
 
@@ -1533,7 +1540,9 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
         grad = grad.bfloat16()
         dx = None
         if ctx.needs_input_grad[0]:
-            dx = _weight_only_mm(grad, (codes, blocks, scale), indptr, expert_ids, transpose=True)
+            dx = _weight_only_mm(
+                grad, (codes, blocks, scale), indptr, expert_ids, transpose=True, wide=ctx.wide_dx
+            )
         dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
         return dx, dw, None, None, None, grad if ctx.needs_input_grad[5] else None, None
 
