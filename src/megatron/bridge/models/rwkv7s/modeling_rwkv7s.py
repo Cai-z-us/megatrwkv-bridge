@@ -870,7 +870,9 @@ def _dispatch_experts(
         combined: torch.Tensor = _WeightedPreCombine.apply(
             rows, weights, token_indices, hidden_states.size(0), layout, expert_weight_only
         )
-        return combined.to(hidden_states.dtype)
+        if run_shared is not None:
+            run_shared()
+        return combined if expert_weight_only else combined.to(hidden_states.dtype)
 
     assert ep_group is not None
     dispatch = _EPDispatch(
@@ -1471,6 +1473,7 @@ def _weight_only_mm(
     *,
     transpose: bool = False,
     residual: torch.Tensor | None = None,
+    wide: bool = False,
 ) -> torch.Tensor:
     from megatron.bridge.peft.rwkv7 import _grouped_bf16
 
@@ -1485,7 +1488,6 @@ def _weight_only_mm(
     # Keep the low bits of ReLU² as a second BF16 operand. Both products
     # share the decoded bank and use separate FP32 accumulators.
     weight = decoded.mT if transpose else decoded
-    wide = residual is not None or x.dtype == torch.float32
     dtype = torch.float32 if scale is not None or wide else torch.bfloat16
     high = x.bfloat16()
     out = _grouped_bf16(high, weight, indptr, out_dtype=dtype)
@@ -1518,9 +1520,10 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
         expert_ids: torch.Tensor,
         pack: _WeightOnlyPack,
         residual: torch.Tensor | None,
+        wide: bool,
     ) -> torch.Tensor:
         ctx.save_for_backward(x if master.requires_grad else None, indptr, expert_ids, *pack)
-        return _weight_only_mm(x, pack, indptr, expert_ids, residual=residual)
+        return _weight_only_mm(x, pack, indptr, expert_ids, residual=residual, wide=wide)
 
     @staticmethod
     def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
@@ -1532,7 +1535,7 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             dx = _weight_only_mm(grad, (codes, blocks, scale), indptr, expert_ids, transpose=True)
         dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
-        return dx, dw, None, None, None, grad if ctx.needs_input_grad[5] else None
+        return dx, dw, None, None, None, grad if ctx.needs_input_grad[5] else None, None
 
 
 class _GroupedBF16Fn(torch.autograd.Function):
@@ -1684,6 +1687,9 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
 
         indptr = _expert_offsets(expert_ids, self.local_num_experts)
         layout = None
+        # A disabled adapter is published as a zero B, without changing the
+        # captured precision or the expert-parallel transfer dtype.
+        wide = self.expert_weight_only and (self.up_lora is not None or self.down_lora is not None)
 
         def project(name: str, x: torch.Tensor) -> torch.Tensor:
             nonlocal layout
@@ -1697,7 +1703,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                     # Direct grouped execution bypasses the adapter's DDP forward pre-hook.
                     ensure_params_ready((lora.lora_A, lora.lora_B))
                     residual = lora._forward_grouped(x.bfloat16(), indptr, out_dtype=torch.float32)
-                result: torch.Tensor = _GroupedWeightOnlyFn.apply(x, weight, indptr, expert_ids, pack, residual)
+                result: torch.Tensor = _GroupedWeightOnlyFn.apply(x, weight, indptr, expert_ids, pack, residual, wide)
                 return result.float() if name == "up" else result
             if precision in ("nvfp4_mixed", "nvfp4_all"):
                 if not self._uses_nvfp4(name):
@@ -1732,9 +1738,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             return out if lora is None else out + lora(x, m_indptr=indptr)
 
         activated = project("up", routed).relu().square()
-        if self.expert_weight_only and self.up_lora is not None and self.up_lora._adapter_enabled:
-            return project("down", activated)
-        return project("down", activated.to(routed.dtype))
+        return project("down", activated if wide else activated.to(routed.dtype))
 
 
 class _TERwkv7sExperts(_Rwkv7sEPExperts):
@@ -2087,11 +2091,12 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             self._configure_projections(model_config)
         else:
             _mark_rwkv7s_fp32_tensors(self.hf)
-        if self.ep_size > 1:
+        if self.ep_size > 1 or self.expert_weight_only:
             for layer in self.hf.model.layers:
                 layer.mlp.forward = MethodType(_rwkv7s_ep_feed_forward, layer.mlp)
-                for param in layer.mlp.experts.parameters():
-                    param.allreduce = False
+                if self.ep_size > 1:
+                    for param in layer.mlp.experts.parameters():
+                        param.allreduce = False
 
         self.router_bias_update_rate = model_config.router_bias_update_rate
         self._router_expert_counts: list[torch.Tensor | None] = [None] * len(self.hf.model.layers)

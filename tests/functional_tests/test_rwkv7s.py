@@ -627,7 +627,7 @@ def _reference_weight_only(
                 weight = nvfp4_kv_dequantize(weight.flatten(0, 1), blocks.flatten(0, 1), scales[0].new_ones(1)).view(
                     experts, weight.size(1), -1
                 )
-            result = rows.new_empty((*ids.shape, weight.size(1)))
+            result = rows.new_empty((*ids.shape, weight.size(1)), dtype=torch.float32)
             for e in range(experts):
                 index = ids == e
                 xi = rows[index]
@@ -635,20 +635,28 @@ def _reference_weight_only(
                     continue
                 # Keep cuTile's K reduction order for the unrounded base accumulator.
                 offsets = torch.tensor([0, xi.size(0)], dtype=torch.int32, device=x.device)
-                base = grouped_mm_bf16(xi, weight[e : e + 1].bfloat16(), offsets, out_dtype=torch.float32)
-                if scales:
-                    base.mul_(scales[0][e])
-                h = torch.mm(xi, a[e].T, out_dtype=torch.float32).bfloat16()
-                delta = torch.mm(h, b[e].T, out_dtype=torch.float32) * scaling
-                result[index] = (base + delta).bfloat16()
+                high = xi.bfloat16()
+                w = weight[e : e + 1].bfloat16()
+                base = grouped_mm_bf16(high, w, offsets, out_dtype=torch.float32)
+                if precision == "fp8":
+                    base *= scales[0][e]
+                if name == "down":
+                    low = (xi - high).bfloat16()
+                    tail = grouped_mm_bf16(low, w, offsets, out_dtype=torch.float32)
+                    base += tail * scales[0][e] if precision == "fp8" else tail
+                if precision == "nvfp4_mixed":
+                    base *= scales[0][e]
+                h = grouped_mm_bf16(high, a[e : e + 1], offsets, out_dtype=torch.bfloat16)
+                delta = grouped_mm_bf16(h, b[e : e + 1], offsets, out_dtype=torch.float32) * scaling
+                result[index] = base + delta
             return result
 
-        activated = project(x[:, None].expand(-1, ids.size(1), -1), "up").float().relu().square().bfloat16()
+        activated = project(x[:, None].expand(-1, ids.size(1), -1), "up").relu().square()
         outputs = project(activated, "down")
         combined = torch.zeros_like(x, dtype=torch.float32)
         for slot in range(ids.size(1)):
             combined = (combined + outputs[:, slot].double() * routes[:, slot, None]).float()
-        return combined.bfloat16(), activated
+        return combined, activated.bfloat16()
 
     if precision == "bf16":
         backend, fmt = moe.CuTileBf16Config(), moe.QuantFormat.BF16
@@ -836,16 +844,40 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
     actual = model(tokens)
     assert len(routes) == config.num_hidden_layers
 
-    def infer_experts(rows: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, *, layer_idx: int) -> torch.Tensor:
+    def infer_mlp(hidden, *, residual, input_ids, rosa_tokens, layer_idx, **kwargs):
+        # The HF dense expert path rounds the routed output before its epilogue.
+        # Exercise the packed inference epilogue with independently computed FP32 slots.
+        mlp = reference.model.layers[layer_idx].mlp
+        ops = load_flash_rwkv2()
+        rows = ops.pretrain_cmix_tokenshift_bf16(hidden.contiguous(), mlp.x_k).flatten(0, 1)
+        _, weights, ids = mlp.gate(rows)
         torch.testing.assert_close((ids, weights), routes[layer_idx], rtol=0, atol=0)
-        return _reference_weight_only(
+        routed, _ = _reference_weight_only(
             rows,
             ids=ids,
             routes=weights,
-            bank=reference.model.layers[layer_idx].mlp.experts,
+            bank=mlp.experts,
             lora=adapters[layer_idx],
             precision="fp8" if mode == "nvfp4_mixed" and layer_idx != 1 else mode,
-        )[0]
+        )
+        shared = ops.pretrain_cmix_shared_experts_bf16(
+            rows, mlp.shared_experts.up_proj.weight, mlp.shared_experts.down_proj.weight
+        )
+        out = ops.infer_cmix_deepembed_rosa_forward_varlen(
+            routed,
+            shared,
+            normed=hidden.flatten(0, 1),
+            input_ids=input_ids.flatten(),
+            s_emb=mlp.s_emb.weight,
+            s1=mlp.s1,
+            s2=mlp.s2,
+            s0=mlp.s0,
+            rosa_tokens=rosa_tokens.flatten(),
+            rosa_emb=mlp.rosa_emb.weight,
+            rosa_proj=mlp.rosa_proj.weight,
+            residual=residual.flatten(0, 1),
+        )
+        return out.view_as(hidden), None
 
     with torch.no_grad(), temporary_distributed_context():
         exported = dict(bridge.export_hf_weights([model], show_progress=False))
@@ -857,16 +889,9 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
         reference = _reference_from_state(config, exported)
         reference.train(False)
         for i, layer in enumerate(reference.model.layers):
-            bank = layer.mlp.experts
-            monkeypatch.setattr(bank, "forward", partial(infer_experts, layer_idx=i))
-            shared = layer.mlp.shared_experts
-            infer_shared = partial(
-                load_flash_rwkv2().pretrain_cmix_shared_experts_bf16,
-                up_weight=shared.up_proj.weight,
-                down_weight=shared.down_proj.weight,
-            )
-            monkeypatch.setattr(shared, "forward", infer_shared)
-        expected = reference(tokens, use_cache=False).logits
+            monkeypatch.setattr(layer.mlp, "forward", partial(infer_mlp, layer_idx=i))
+        cu = torch.tensor([0, tokens.size(1)], dtype=torch.int32, device=tokens.device)
+        expected = reference(tokens, cu_seq_lens_q=cu, use_cache=False).logits
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     del actual
     routes.clear()

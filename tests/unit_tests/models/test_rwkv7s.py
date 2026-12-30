@@ -2122,6 +2122,13 @@ def test_weight_only_expert_update(
             bank.down_lora.load_state_dict({"lora_B": saved_b}, strict=False)
             torch.testing.assert_close(bank._run_local(x, ids), disabled, rtol=0, atol=0)
             bank.down_lora.enable_adapter_layers()
+            saved_up = bank.up_lora.lora_B.clone()
+            bank.up_lora.lora_B.zero_()
+            zero_up = bank._run_local(x, ids)
+            bank.up_lora.lora_B.copy_(saved_up)
+            bank.up_lora.disable_adapter_layers()
+            torch.testing.assert_close(bank._run_local(x, ids), zero_up, rtol=0, atol=0)
+            bank.up_lora.enable_adapter_layers()
             torch.testing.assert_close(bank._run_local(x, ids), updated, rtol=0, atol=0)
             assert pack.call_count == (2 if precision == "fp8" else 0)
             with torch.autocast("cpu", dtype=torch.bfloat16):
