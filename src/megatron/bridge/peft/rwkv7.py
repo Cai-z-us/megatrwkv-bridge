@@ -148,10 +148,18 @@ def _grouped_bf16(
                     if start != end
                 ]
             )
+    # cuDNN caches a plan per row count. EP dispatch changes that count at every
+    # layer. Bucket the allocation and leave all real expert offsets untouched.
+    # cuDNN assigns the zero tail to the last expert. Slice it off before any
+    # projection, loss or weight gradient can consume it.
+    rows = x.size(0)
+    bucket = min(2048, 1 << (rows - 1).bit_length())
+    if padding := -rows % bucket:
+        x = F.pad(x, (0, 0, 0, padding))
     out: torch.Tensor = _flashinfer_op("grouped_mm_bf16")(
         x.contiguous(), weight.contiguous(), m_indptr, out_dtype=out_dtype, backend="cudnn"
     )
-    return out
+    return out[:rows]
 
 
 class _SM120GroupedLoRAFunction(torch.autograd.Function):
