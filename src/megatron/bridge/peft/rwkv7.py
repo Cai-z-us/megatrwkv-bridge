@@ -14,6 +14,7 @@ from zlib import crc32
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.utils import ensure_params_ready, get_pg_rank, get_pg_size, unwrap_model
 from peft.tuners.lora.config import LoraConfig
 from peft.tuners.lora.layer import Linear
@@ -84,8 +85,66 @@ if triton is not None:
             m = i + tl.arange(0, BM)
             dy = tl.load(grad_out + m[:, None] * N + n[None, :], (m[:, None] < end) & (n[None, :] < N), 0)
             x = tl.load(inp + m[:, None] * K + k[None, :], (m[:, None] < end) & (k[None, :] < K), 0)
-            acc = tl.dot(tl.trans(dy), x, acc, input_precision="ieee")
+            if dy.dtype == tl.float32:
+                acc = tl.dot(tl.trans(dy), x.to(tl.float32), acc, input_precision="tf32x3")
+            elif x.dtype == tl.float32 and dy.dtype == tl.bfloat16:
+                high = x.to(tl.bfloat16)
+                low = (x - high.to(tl.float32)).to(tl.bfloat16)
+                acc = tl.dot(tl.trans(dy), high, acc)
+                acc = tl.dot(tl.trans(dy), low, acc)
+            else:
+                acc = tl.dot(tl.trans(dy), x, acc, input_precision="ieee")
         tl.store(out_wgrad + (e * N + n[:, None]) * K + k[None, :], acc * SCALE, (n[:, None] < N) & (k[None, :] < K))
+
+    @triton.jit  # type: ignore[untyped-decorator]  # Triton has no type stubs.
+    def _grouped_lora_dgrad_kernel(
+        grad,
+        weight,
+        slots,
+        groups,
+        count,
+        out,
+        rows,
+        K: tl.constexpr,
+        N: tl.constexpr,
+        SCALE: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+    ) -> None:
+        block = tl.program_id(0)
+        if block * 16 >= tl.load(count):
+            return
+        e = tl.load(groups + block)
+        m = tl.load(slots + block * 16 + tl.arange(0, 16))
+        n = tl.program_id(1) * BN + tl.arange(0, BN)
+        acc = tl.zeros((16, BN), tl.float32)
+        for start in range(0, K, BK):
+            k = start + tl.arange(0, BK)
+            x = tl.load(grad + m[:, None] * K + k[None, :], (m[:, None] < rows) & (k[None, :] < K), 0)
+            w = tl.load(weight + (e * K + k[:, None]) * N + n[None, :], (k[:, None] < K) & (n[None, :] < N), 0)
+            acc = tl.dot(x.to(tl.float32), w, acc, input_precision="tf32x3")
+        tl.store(out + m[:, None] * N + n[None, :], acc * SCALE, (m[:, None] < rows) & (n[None, :] < N))
+
+
+def _grouped_lora_dgrad(
+    dy: torch.Tensor,
+    weight: torch.Tensor,
+    layout: tuple[torch.Tensor, ...],
+    *,
+    scale: float = 1.0,
+) -> torch.Tensor:
+    """Multiply by the FP32 factors in their original layout without a rounded transpose."""
+    rows, k = dy.shape
+    n = weight.size(2)
+    out = dy.new_empty((rows, n), dtype=torch.float32)
+    if rows:
+        padded, _, _, slots, groups = layout
+        bn = 16 if n <= 16 else 128
+        bk = 16 if k <= 16 else 64
+        _grouped_lora_dgrad_kernel[(groups.numel(), triton.cdiv(n, bn))](
+            dy, weight, slots, groups, padded[-1:], out, rows, k, n, scale, bn, bk, num_warps=1 if bn == 16 else 4
+        )
+    return out
 
 
 def _nora_grouped(a: torch.Tensor, grad: torch.Tensor | None = None) -> torch.Tensor:
@@ -109,21 +168,27 @@ class _GroupedNoRA(torch.autograd.Function):
 
 
 def _grouped_lora_wgrad(
-    grad_out: torch.Tensor, inp: torch.Tensor, m_indptr: torch.Tensor, *, scale: float = 1.0
+    grad_out: torch.Tensor,
+    inp: torch.Tensor,
+    m_indptr: torch.Tensor,
+    *,
+    scale: float = 1.0,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
+    out_dtype = out_dtype or grad_out.dtype
     experts, n, k = m_indptr.numel() - 1, grad_out.size(1), inp.size(1)
     if not inp.size(0):
-        return inp.new_zeros((experts, n, k))
+        return grad_out.new_zeros((experts, n, k), dtype=out_dtype)
     if inp.device.type == "cpu":
         offsets = m_indptr.tolist()
         with torch.autocast("cpu", enabled=False):
             return torch.stack(
                 [
-                    ((grad_out[start:end].float().T @ inp[start:end].float()) * scale).to(inp.dtype)
+                    ((grad_out[start:end].float().T @ inp[start:end].float()) * scale).to(out_dtype)
                     for start, end in zip(offsets, offsets[1:])
                 ]
             )
-    grad = inp.new_empty((experts, n, k))
+    grad = grad_out.new_empty((experts, n, k), dtype=out_dtype)
     bn, bk = (16 if n <= 16 else 32), (16 if k <= 16 else 64)
     _grouped_lora_wgrad_kernel[(triton.cdiv(n, bn), triton.cdiv(k, bk), experts)](
         grad_out.contiguous(), inp.contiguous(), m_indptr, grad, n, k, bn, bk, 32, scale
@@ -798,12 +863,16 @@ class RWKV7SLoRA(RWKV7LoRA):
                             alpha=self.expert_alpha if self.expert_alpha is not None else self.expert_dim,
                             use_nora=self.use_nora,
                             device=weight.device,
-                            dtype=weight.dtype,
+                            dtype=torch.float32
+                            if module.native_nvfp4_lora or module.native_nvfp4_edge
+                            else weight.dtype,
                             base_seed=torch.initial_seed() + crc32(path.encode()),
                             ep_rank=ep_rank,
                         )
                         setattr(module, adapter_name, adapter)
                     for param in adapter.parameters():
+                        if module.native_nvfp4_lora or module.native_nvfp4_edge:
+                            mark_keep_in_fp32(param)
                         param.requires_grad_(True)
                         if ep_size > 1:
                             param.allreduce = False

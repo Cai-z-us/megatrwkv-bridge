@@ -308,6 +308,18 @@ def _check_fp8_collectives(rank, group, fp8_combine):
     torch.testing.assert_close(y.grad, expected[: sum(recv)], rtol=0, atol=0)
 
 
+def _check_weight_only_combine(rank, group):
+    send, recv = ([0, 2], [0, 0]) if rank == 0 else ([0, 0], [2, 0])
+    rows = torch.arange(258, dtype=torch.float32).view(2, 129) / 41
+    x = rows[: sum(send)].requires_grad_()
+    with patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as a2a:
+        returned = _CombineAllToAll.apply(x, send, recv, group, False, False, True)
+        returned.backward(rows[: sum(recv)])
+    assert [call.args[1].dtype for call in a2a.call_args_list] == [torch.float32, torch.bfloat16]
+    torch.testing.assert_close(returned, rows[: sum(recv)], rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, x.detach().bfloat16().float(), rtol=0, atol=0)
+
+
 def _check_ep_feed_forward(group, hf_config):
     from transformers.integrations import flash_rwkv2
     from transformers.models.rwkv7s import modeling_rwkv7s as hf_modeling
@@ -416,6 +428,7 @@ def _rwkv7s_ep_worker(rank, rendezvous, hf_config):
         _check_expert_parallel_dispatch(rank, group, hf_config)
         for fp8_combine in (False, True):
             _check_fp8_collectives(rank, group, fp8_combine)
+        _check_weight_only_combine(rank, group)
         _check_ep_feed_forward(group, hf_config)
         singleton = [dist.new_group([peer]) for peer in range(group.size())][rank]
         _check_ep_grouped_export(group, singleton, hf_config, use_te=False)
@@ -633,19 +646,23 @@ def _check_bf16_expert_parallel(hf_config: Rwkv7sConfig, group: dist.ProcessGrou
             return full[ids].float()
 
         def project(rows: torch.Tensor, name: str) -> torch.Tensor:
-            out = gather(getattr(bank, f"{name}_proj")) @ rows
+            weight = gather(getattr(bank, f"{name}_proj"))
+            high = rows.bfloat16().float()
+            out = weight @ high
             adapter = getattr(bank, f"{name}_lora")
-            if adapter is not None:
-                h = (gather(adapter.effective_a().bfloat16()) @ rows).bfloat16()
-                out += (gather(adapter.lora_B) @ h.float()) * adapter.scaling
-            return out.bfloat16()
+            if adapter is None:
+                return out.bfloat16()
+            if name == "down":
+                out += weight @ (rows - high).bfloat16().float()
+            h = (gather(adapter.effective_a().bfloat16()) @ high).bfloat16()
+            return out + (gather(adapter.lora_B) @ h.float()) * adapter.scaling
 
-        hidden = project(x[:, None, :, None].float(), "up").float().relu().square().bfloat16()
+        hidden = project(x[:, None, :, None].float(), "up").float().relu().square()
         outputs = project(hidden.float(), "down").squeeze(-1)
         combined = torch.zeros_like(x, dtype=torch.float32)
         for slot in range(ids.size(1)):
             combined = (combined + outputs[:, slot].double() * weights[:, slot, None]).float()
-        return combined.bfloat16()
+        return combined.to(outputs.dtype)
 
     for adapt in (False, True):
         if adapt:
@@ -1907,6 +1924,30 @@ def test_weight_only_precision_config(hf_config, mode):
             replace(cfg, **override)
 
 
+def test_native_nvfp4_lora_config():
+    cfg = replace(
+        _native_bf16_config(_rwkv7s_34_6b_config()), low_precision_mode="nvfp4_mixed", native_nvfp4_lora=True
+    )
+    restored = RWKV7SModelConfig.from_dict(cfg.as_dict())
+    assert restored.prepack_frozen_weights and restored.aligned_experts and not restored.expert_weight_only
+    assert restored.resolved_use_flashinfer_grouped_experts()
+    assert not restored.resolved_ep_all_to_all_fp8()
+    assert not restored.resolved_ep_all_to_all_fp8_combine()
+    for field in ("moe_ffn_hidden_size", "hidden_size"):
+        invalid = RWKV7SModelConfig.from_dict(cfg.as_dict())
+        setattr(invalid, field, 192)
+        with pytest.raises(ValueError, match="divisible by 128"):
+            invalid.validate_low_precision()
+    for override in (
+        {"low_precision_mode": "bf16"},
+        {"expert_weight_only": True},
+        {"use_flashinfer_grouped_experts": False},
+        {"ep_all_to_all_fp8": True},
+    ):
+        with pytest.raises(ValueError, match="native_nvfp4_lora"):
+            replace(cfg, **override)
+
+
 def test_flashinfer_selection(hf_config):
     cfg = replace(_native_bf16_config(hf_config), low_precision_mode="nvfp4_all")
     assert cfg.checkpoint_strategy == "all" and cfg.wkv_checkpoint_interval == 16
@@ -2073,16 +2114,25 @@ def test_weight_only_expert_update(
         outputs = []
         for i, w in enumerate(weight):
             xi = rows[ids == i]
-            base = F.linear(xi.float(), w.float()) * scale[i]
-            h = F.linear(xi.float(), a[i].float()).bfloat16()
+            high = xi.bfloat16()
+            # The down base consumes high+low, with one FP32 dX through ReLU².
+            base = F.linear(xi.float() if name == "down" else high.float(), w.float()) * scale[i]
+            if name == "down":
+                low = (xi - high).detach().bfloat16()
+                split = F.linear(high.float(), w.float()) * scale[i] + F.linear(low.float(), w.float()) * scale[i]
+                base = split.detach() + (base - base.detach())
+            h = F.linear(xi.bfloat16().float(), a[i].float()).bfloat16()
             residual = F.linear(h.float(), adapter.lora_B[i].float()) * adapter.scaling
-            outputs.append((base + residual).bfloat16())
+            outputs.append(base + residual)
         return torch.cat(outputs)
 
-    hidden = project(x, "up").float().relu().square().bfloat16()
+    up = project(x, "up")
+    # Both backward GEMMs consume BF16 dY, while the forward stays FP32.
+    up.register_hook(lambda grad: grad.bfloat16().float())
+    hidden = up.relu().square()
     expected = project(hidden, "down")
     params = (x, *bank.up_lora.parameters(), *bank.down_lora.parameters())
-    dy = torch.randn_like(expected)
+    dy = torch.randn_like(expected, dtype=torch.bfloat16).float()
     grads = torch.autograd.grad(expected, params, dy)
     with (
         patch.object(modeling, "_quantize_expert_fp8", wraps=modeling._quantize_expert_fp8) as pack,
@@ -2115,6 +2165,13 @@ def test_weight_only_expert_update(
             bank.down_lora.load_state_dict({"lora_B": saved_b}, strict=False)
             torch.testing.assert_close(bank._run_local(x, ids), disabled, rtol=0, atol=0)
             bank.down_lora.enable_adapter_layers()
+            saved_up = bank.up_lora.lora_B.clone()
+            bank.up_lora.lora_B.zero_()
+            zero_up = bank._run_local(x, ids)
+            bank.up_lora.lora_B.copy_(saved_up)
+            bank.up_lora.disable_adapter_layers()
+            torch.testing.assert_close(bank._run_local(x, ids), zero_up, rtol=0, atol=0)
+            bank.up_lora.enable_adapter_layers()
             torch.testing.assert_close(bank._run_local(x, ids), updated, rtol=0, atol=0)
             assert pack.call_count == (2 if precision == "fp8" else 0)
             with torch.autocast("cpu", dtype=torch.bfloat16):

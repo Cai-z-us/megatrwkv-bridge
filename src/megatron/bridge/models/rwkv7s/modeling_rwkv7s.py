@@ -180,6 +180,13 @@ _FP8_SCALE_MIN = 1e-30
 
 if triton is not None:
 
+    @triton.jit
+    def _relu_squared_grad(dy, activated, out, size, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        y = tl.load(activated + i, i < size, 0.0)
+        grad = tl.load(dy + i, i < size, 0.0)
+        tl.store(out + i, grad * (2.0 * tl.sqrt(y)), i < size)
+
     @triton.jit  # type: ignore[untyped-decorator]  # Triton has no type stubs.
     def _head_ce_backward(
         logits: tl.tensor,
@@ -581,7 +588,7 @@ class _WeightedPreCombine(torch.autograd.Function):
             return _reduce_routes(local_out, route_weights, order, offsets, fuse_weights=fuse_weights)
         combined = local_out.new_zeros((num_unique, width), dtype=torch.float32)
         if fuse_weights:
-            # Keep the BF16 x FP32 product exact until each FP32 addition, as in cuTile's FMA.
+            # Keep the product exact until each FP32 addition, as in cuTile's FMA.
             assert layout is not None
             order, offsets = layout
             for slot in range(int(offsets.diff().max())):
@@ -637,11 +644,13 @@ class _CombineAllToAll(torch.autograd.Function):
         group: dist.ProcessGroup,
         fp8: bool,
         fp8_combine: bool = False,
+        bf16_grad: bool = False,
         pre_combined: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ctx.group = group
         ctx.fp8 = fp8
         ctx.send_splits, ctx.recv_splits = send_splits, recv_splits
+        ctx.bf16_grad = bf16_grad
         if pre_combined is not None:
             return pre_combined.view_as(pre_combined)
         send = rows.to(torch.bfloat16) if fp8 and not fp8_combine else rows
@@ -649,8 +658,12 @@ class _CombineAllToAll(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
-        grad_rows = _all_to_all_rows(grad_output, ctx.send_splits, ctx.recv_splits, ctx.group, fp8=ctx.fp8)
-        return grad_rows, None, None, None, None, None, None
+        # The token owner has already formed the FP32 router gradient.
+        # Both weight-only backward GEMMs consume BF16 dY. Round it once
+        # before the reverse exchange instead of sending FP32 over PCIe.
+        send = grad_output.bfloat16() if ctx.bf16_grad else grad_output
+        grad_rows = _all_to_all_rows(send, ctx.send_splits, ctx.recv_splits, ctx.group, fp8=ctx.fp8)
+        return grad_rows, None, None, None, None, None, None, None
 
 
 def _topk_routes(
@@ -704,7 +717,7 @@ class _EPDispatch:
         self.weights = weights
         self.slot_layout = slot_layout
         self.token_indices = token_indices
-        # Weight-only experts send unweighted BF16 routes back through every EP level.
+        # Weight-only experts send unweighted routes back through every EP level.
         # Only the token owner has the original slot order and the FP32 router weights.
         self.return_routes = slot_layout is not None or weights is None
         self.group = group
@@ -794,7 +807,7 @@ class _EPDispatch:
             send_splits, recv_splits = self.recv_route_splits, self.send_route_splits
         else:
             send_splits, recv_splits = self.recv_unique_splits, self.send_unique_splits
-        args = (combined, send_splits, recv_splits, self.group, self.fp8, self.fp8_combine)
+        args = (combined, send_splits, recv_splits, self.group, self.fp8, self.fp8_combine, self.return_routes)
         if comm_stream is None:
             returned = _CombineAllToAll.apply(*args)
             return lambda: self._accumulate(returned)
@@ -870,7 +883,9 @@ def _dispatch_experts(
         combined: torch.Tensor = _WeightedPreCombine.apply(
             rows, weights, token_indices, hidden_states.size(0), layout, expert_weight_only
         )
-        return combined.to(hidden_states.dtype)
+        if run_shared is not None:
+            run_shared()
+        return combined if expert_weight_only else combined.to(hidden_states.dtype)
 
     assert ep_group is not None
     dispatch = _EPDispatch(
@@ -940,6 +955,12 @@ class _Rwkv7sEPExperts(torch.nn.Module):
 
     local_num_experts: int
     expert_weight_only: bool = False
+    native_nvfp4_lora: bool = False
+    native_nvfp4_edge: bool = False
+
+    @property
+    def aligned_experts(self) -> bool:
+        return self.expert_weight_only or self.native_nvfp4_lora
 
     def __init__(
         self,
@@ -980,7 +1001,7 @@ class _Rwkv7sEPExperts(torch.nn.Module):
             local_num_experts=self.local_num_experts,
             ep_group=self.ep_group,
             run_local=self._run_local,
-            expert_weight_only=self.expert_weight_only,
+            expert_weight_only=self.aligned_experts,
             fp8=self.ep_all_to_all_fp8,
             fp8_combine=self.ep_all_to_all_fp8_combine,
             intra_group=self.intra_group,
@@ -1020,7 +1041,7 @@ class _Rwkv7sEPExperts(torch.nn.Module):
             _EPDispatch(
                 rows,
                 *_topk_routes(
-                    rows, ids, w, self.local_num_experts * group.size(), expert_weight_only=self.expert_weight_only
+                    rows, ids, w, self.local_num_experts * group.size(), expert_weight_only=self.aligned_experts
                 ),
                 experts_per_peer=self.local_num_experts,
                 group=group,
@@ -1310,9 +1331,11 @@ def _pack_expert_weights(weight: torch.Tensor, group: dist.ProcessGroup | None) 
     quantize = _flashinfer_op("scaled_fp4_grouped_quantize")
     if quantize is not None:
         weight = weight.contiguous()
-        alpha = _matrix_amax(weight) / (448 * 6)
+        # Keep the operation order identical to irwkv at E4M3 rounding boundaries.
+        gs = (448.0 * 6.0) / _matrix_amax(weight)
+        alpha = gs.reciprocal()
         lengths = torch.full((e,), n, dtype=torch.int32, device=weight.device)
-        q, sf = quantize(weight, lengths, alpha.reciprocal())
+        q, sf = quantize(weight, lengths, gs)
         # Undo the masked GEMM views to expose the underlying [E,N,K/2] and
         # [E,N/128,K/64,32,4,4] CUTLASS storage without copying either bank.
         q = q.permute(2, 0, 1).view(torch.uint8)
@@ -1356,6 +1379,95 @@ def _grouped_nvfp4_mm(
         out_dtype=torch.bfloat16,
     )
     return out.index_select(0, rows)
+
+
+class _PerTokenNVFP4GroupedFn(torch.autograd.Function):
+    """Share the native projections and rank expansion with inference."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        weight: _WeightOnlyPack,
+        transpose: _NVFP4 | None,
+        layout: tuple[torch.Tensor, ...],
+        indptr: torch.Tensor,
+        base_up: tuple[torch.Tensor, ...] | None,
+        a: torch.Tensor | None,
+        b: torch.Tensor | None,
+        scaling: float,
+        expert_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        from flashrwkv2 import (
+            cmix_grouped_lora_down,
+            cmix_grouped_nvfp4_mm,
+            cmix_routed_lora_expand,
+            cmix_routed_lora_h,
+        )
+
+        padded, _, _, slots, groups = layout
+        routing = slots, groups, padded[-1:]
+        block = slots.numel() // groups.numel() if groups.numel() else 16
+        h = cmix_routed_lora_h(x, a, *routing, block_size=block, top_k=1) if a is not None else None
+        if base_up is None:
+            if transpose is not None:
+                y, frozen = cmix_grouped_nvfp4_mm(x, weight, *layout, up_lora=(h, b, scaling))
+            else:
+                up = _weight_only_mm(x, weight, indptr, expert_ids, wide=True)
+                y, frozen = cmix_routed_lora_expand(
+                    h, b, up, *routing, block_size=block, scaling=scaling, relu_squared=True, split_output=True
+                )
+            ctx.mark_non_differentiable(*frozen)
+        else:
+            frozen = ()
+            y = cmix_grouped_lora_down(base_up, weight, *routing, block, h, b, scaling)
+        ctx.native = transpose is not None
+        ctx.save_for_backward(
+            x, y if base_up is None else None, h, a, b, indptr, expert_ids, *(transpose or weight), *layout
+        )
+        ctx.scaling = scaling
+        ctx.set_materialize_grads(False)
+        return y, *frozen
+
+    @staticmethod
+    def backward(ctx: Any, dy: torch.Tensor, *_frozen: None) -> tuple[torch.Tensor | None, ...]:
+        from flashrwkv2 import cmix_grouped_nvfp4_mm
+
+        from megatron.bridge.peft.rwkv7 import _grouped_lora_dgrad, _grouped_lora_wgrad
+
+        x, activated, h, a, b, indptr, expert_ids, w, sf, alpha, *layout = ctx.saved_tensors
+        if activated is not None and activated.numel():
+            # sqrt(ReLU(z)^2) recovers ReLU(z) without saving another activation.
+            grad = torch.empty_like(activated)
+            _relu_squared_grad[(triton.cdiv(grad.numel(), 1024),)](
+                dy.contiguous(), activated, grad, grad.numel(), 1024
+            )
+        else:
+            grad = dy.contiguous()
+        dx = da = db = adapter = None
+        if b is not None:
+            if ctx.needs_input_grad[0] or ctx.needs_input_grad[6]:
+                dh = _grouped_lora_dgrad(grad, b, layout, scale=ctx.scaling)
+                if ctx.needs_input_grad[6]:
+                    da = _grouped_lora_wgrad(dh, x, indptr, out_dtype=a.dtype)
+                if ctx.needs_input_grad[0]:
+                    adapter = _grouped_lora_dgrad(dh, a, layout)
+            if ctx.needs_input_grad[7]:
+                db = _grouped_lora_wgrad(grad, h, indptr, scale=ctx.scaling, out_dtype=b.dtype)
+        if ctx.needs_input_grad[0]:
+            if ctx.native:
+                dx = cmix_grouped_nvfp4_mm(grad, (w, sf, alpha), *layout, out_dtype=x.dtype, adapter=adapter)
+            else:
+                dx = _weight_only_mm(
+                    grad.bfloat16(),
+                    (w, sf, alpha),
+                    indptr,
+                    expert_ids,
+                    transpose=True,
+                    residual=adapter,
+                    wide=x.dtype == torch.float32,
+                )
+        return dx, None, None, None, None, None, da, db, None, None
 
 
 class _PrepackedNVFP4GroupedFn(torch.autograd.Function):
@@ -1471,6 +1583,7 @@ def _weight_only_mm(
     *,
     transpose: bool = False,
     residual: torch.Tensor | None = None,
+    wide: bool = False,
 ) -> torch.Tensor:
     from megatron.bridge.peft.rwkv7 import _grouped_bf16
 
@@ -1482,14 +1595,27 @@ def _weight_only_mm(
     else:
         decoded = _flashinfer_op("nvfp4_kv_dequantize")(codes.flatten(0, 1), blocks, scale.new_ones(1))
         decoded = decoded.view(*codes.shape[:2], -1)
-    # Round only once, after the per-expert base scale and the independent LoRA update.
-    dtype = torch.float32 if scale is not None or residual is not None else torch.bfloat16
-    out: torch.Tensor = _grouped_bf16(x, decoded.mT if transpose else decoded, indptr, out_dtype=dtype)
-    if scale is not None:
-        out.mul_(scale.index_select(0, expert_ids))
+    # Keep the low bits of ReLU² as a second BF16 operand. Both products
+    # share the decoded bank and use separate FP32 accumulators.
+    weight = decoded.mT if transpose else decoded
+    dtype = torch.float32 if scale is not None or wide else torch.bfloat16
+    high = x.bfloat16()
+    out = _grouped_bf16(high, weight, indptr, out_dtype=dtype)
+    factors = scale.index_select(0, expert_ids) if scale is not None else None
+    if x.dtype == torch.float32:
+        low = (x - high).bfloat16()
+        correction = _grouped_bf16(low, weight, indptr, out_dtype=dtype)
+        if blocks is None and factors is not None:
+            # cuTile applies the per-expert FP8 scale inside each GEMM.
+            out.mul_(factors)
+            correction.mul_(factors)
+            factors = None
+        out.add_(correction)
+    if factors is not None:
+        out.mul_(factors)
     if residual is not None:
         out.add_(residual)
-    return out.bfloat16()
+    return out if wide else out.bfloat16()
 
 
 class _GroupedWeightOnlyFn(torch.autograd.Function):
@@ -1504,20 +1630,23 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
         expert_ids: torch.Tensor,
         pack: _WeightOnlyPack,
         residual: torch.Tensor | None,
+        wide: bool,
     ) -> torch.Tensor:
+        ctx.wide_dx = x.dtype == torch.float32
         ctx.save_for_backward(x if master.requires_grad else None, indptr, expert_ids, *pack)
-        return _weight_only_mm(x, pack, indptr, expert_ids, residual=residual)
+        return _weight_only_mm(x, pack, indptr, expert_ids, residual=residual, wide=wide)
 
     @staticmethod
     def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad
 
         x, indptr, expert_ids, codes, blocks, scale = ctx.saved_tensors
+        grad = grad.bfloat16()
         dx = None
         if ctx.needs_input_grad[0]:
-            dx = _weight_only_mm(grad, (codes, blocks, scale), indptr, expert_ids, transpose=True)
+            dx = _weight_only_mm(grad, (codes, blocks, scale), indptr, expert_ids, transpose=True, wide=ctx.wide_dx)
         dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
-        return dx, dw, None, None, None, grad if ctx.needs_input_grad[5] else None
+        return dx, dw, None, None, None, grad if ctx.needs_input_grad[5] else None, None
 
 
 class _GroupedBF16Fn(torch.autograd.Function):
@@ -1552,6 +1681,8 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
         up_precision: RWKV7SLowPrecisionMode = "nvfp4_all",
         down_precision: RWKV7SLowPrecisionMode = "nvfp4_all",
         expert_weight_only: bool = False,
+        native_nvfp4_lora: bool = False,
+        native_nvfp4_edge: bool = False,
         prepack_frozen_weights: bool = True,
         shard_frozen_bf16_master: bool = False,
         dp_group: dist.ProcessGroup | None = None,
@@ -1563,6 +1694,8 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
         self.up_precision = up_precision
         self.down_precision = down_precision
         self.expert_weight_only = expert_weight_only
+        self.native_nvfp4_lora = native_nvfp4_lora
+        self.native_nvfp4_edge = native_nvfp4_edge
         self._weight_only_cache: dict[str, tuple[_WeightVersions, _WeightOnlyPack]] = {}
         _init_frozen_master(
             self,
@@ -1589,6 +1722,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             and _flashinfer_op("group_gemm_nvfp4_nt_groupwise") is not None
         )
 
+    @torch.inference_mode(False)
     @torch.no_grad()
     def refresh_nvfp4_cache(self, projection: str | None = None) -> None:
         """Gather frozen execution weights after loading or merging the local master shard."""
@@ -1648,6 +1782,38 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
         self._weight_only_cache[name] = (_weight_versions(master), pack)
         return pack
 
+    def _run_nvfp4_lora(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        from flashrwkv2 import cmix_grouped_nvfp4_layout
+
+        from megatron.bridge.peft.rwkv7 import _GroupedNoRA
+
+        indptr = _expert_offsets(expert_ids, self.local_num_experts)
+
+        def factors(module: _RWKV7SGroupedLoRA | None):
+            if module is None or not module._adapter_enabled:
+                return None, None, 1.0
+            ensure_params_ready((module.lora_A, module.lora_B))
+            a = _GroupedNoRA.apply(module.lora_A) if module.use_nora and routed.size(0) else module.lora_A
+            return a, module.lora_B, module.scaling
+
+        layout = cmix_grouped_nvfp4_layout(expert_ids, indptr)
+
+        def native(name: str, x: torch.Tensor, frozen: tuple[torch.Tensor, ...] | None = None):
+            if self.native_nvfp4_lora:
+                if getattr(self, f"{name}_fp4") is None:
+                    self.refresh_nvfp4_cache(name)
+                weight = _packed_weight(self, name)
+                transpose = _packed_weight(self, f"{name}_t")
+            else:
+                weight = self._weight_only_pack(name, getattr(self, f"{name}_proj"))
+                transpose = None
+            return _PerTokenNVFP4GroupedFn.apply(
+                x, weight, transpose, layout, indptr, frozen, *factors(getattr(self, f"{name}_lora")), expert_ids
+            )
+
+        activated, *up = native("up", routed)
+        return native("down", activated, tuple(up))[0]
+
     def _run_local(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
         bf16 = self.up_precision == self.down_precision == "bf16"
         supported = routed.dtype == torch.bfloat16 and triton is not None
@@ -1656,6 +1822,9 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                 return super()._run_local(routed, expert_ids)
         elif not bf16 and not (supported and _sm120(routed.device)):
             raise RuntimeError("RWKV7S FlashInfer low-precision experts require SM120+, BF16 inputs and Triton.")
+
+        if self.native_nvfp4_lora or self.native_nvfp4_edge:
+            return self._run_nvfp4_lora(routed, expert_ids)
 
         if self.expert_weight_only and routed.is_cuda:
             if not supported:
@@ -1669,6 +1838,9 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
 
         indptr = _expert_offsets(expert_ids, self.local_num_experts)
         layout = None
+        # A disabled adapter is published as a zero B, without changing the
+        # captured precision or the expert-parallel transfer dtype.
+        wide = self.expert_weight_only and (self.up_lora is not None or self.down_lora is not None)
 
         def project(name: str, x: torch.Tensor) -> torch.Tensor:
             nonlocal layout
@@ -1681,8 +1853,8 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                 if lora is not None and lora._adapter_enabled:
                     # Direct grouped execution bypasses the adapter's DDP forward pre-hook.
                     ensure_params_ready((lora.lora_A, lora.lora_B))
-                    residual = lora._forward_grouped(x, indptr, out_dtype=torch.float32)
-                result: torch.Tensor = _GroupedWeightOnlyFn.apply(x, weight, indptr, expert_ids, pack, residual)
+                    residual = lora._forward_grouped(x.bfloat16(), indptr, out_dtype=torch.float32)
+                result: torch.Tensor = _GroupedWeightOnlyFn.apply(x, weight, indptr, expert_ids, pack, residual, wide)
                 return result.float() if name == "up" else result
             if precision in ("nvfp4_mixed", "nvfp4_all"):
                 if not self._uses_nvfp4(name):
@@ -1717,7 +1889,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             return out if lora is None else out + lora(x, m_indptr=indptr)
 
         activated = project("up", routed).relu().square()
-        return project("down", activated.to(routed.dtype))
+        return project("down", activated if wide else activated.to(routed.dtype))
 
 
 class _TERwkv7sExperts(_Rwkv7sEPExperts):
@@ -1821,8 +1993,8 @@ def _replace_with_te_projections(
     """Select local projection backends while retaining a common EP transport."""
     precision = model_config.low_precision_mode
     edge_precision: RWKV7SLowPrecisionMode = "fp8" if precision == "nvfp4_mixed" else precision
-    dense_precision: RWKV7SLowPrecisionMode = "bf16" if model_config.expert_weight_only else edge_precision
-    if model_config.expert_weight_only:
+    dense_precision: RWKV7SLowPrecisionMode = "bf16" if model_config.aligned_experts else edge_precision
+    if model_config.aligned_experts:
         # Keep the native head for fused CE and SAPO unless RWKV7SLoRA targets it.
         hf_model.lm_head._rwkv7s_weight_only = True
     copy_weights = model_config.perform_initialization
@@ -1848,7 +2020,7 @@ def _replace_with_te_projections(
         linear = getattr(parent, attr)
         if not isinstance(linear, torch.nn.Linear) or linear.bias is not None:
             raise ValueError(f"Expected bias-free nn.Linear for TE projection '{attr}', got {type(linear).__name__}.")
-        if model_config.expert_weight_only:
+        if model_config.aligned_experts:
             setattr(parent, attr, _FlashRWKV7SLinear(linear))
             return
         if use_flashinfer and model_config.prepack_frozen_weights and precision == "nvfp4_all":
@@ -1870,11 +2042,7 @@ def _replace_with_te_projections(
                 te_linear.weight.copy_(linear.weight)
         setattr(parent, attr, te_linear)
 
-    expert_options = (
-        dict(master_options, expert_weight_only=model_config.expert_weight_only)
-        if use_flashinfer
-        else {"copy_weights": copy_weights}
-    )
+    expert_options = dict(master_options) if use_flashinfer else {"copy_weights": copy_weights}
     layers = hf_model.model.layers
     edge = model_config.low_precision_edge_layers
     for i, layer in enumerate(layers):
@@ -1887,6 +2055,13 @@ def _replace_with_te_projections(
             continue
         backend = _FlashInferNVFP4Experts if use_flashinfer else _TERwkv7sExperts
         expert_precision = precision if edge <= i < len(layers) - edge else edge_precision
+        if use_flashinfer:
+            native = model_config.native_nvfp4_lora and expert_precision == "nvfp4_mixed"
+            expert_options.update(
+                native_nvfp4_lora=native,
+                native_nvfp4_edge=model_config.native_nvfp4_lora and not native,
+                expert_weight_only=model_config.aligned_experts and not native,
+            )
         layer.mlp.experts = backend(
             layer.mlp.experts,
             up_precision=expert_precision,
@@ -1964,7 +2139,8 @@ def _rwkv7s_ep_feed_forward(
             shared_out = shared_experts(flat)
 
         routed_out = experts(flat, topk_indices, topk_weights, run_shared=run_shared)
-    routed_out = routed_out.to(dtype).contiguous()
+    # Preserve FP32 routed updates through DeepEmbed, ROSA and the residual add.
+    routed_out = routed_out.contiguous()
     epilogue_kwargs = {"residual": None if residual is None else residual.contiguous().view(-1, normed.shape[-1])}
     if input_ids is not None:
         epilogue_kwargs.update(
@@ -1983,6 +2159,11 @@ def _rwkv7s_ep_feed_forward(
         )
     output = flash_rwkv2.pretrain_cmix_deepembed_rosa_bf16(routed_out, shared_out, **epilogue_kwargs)
     return output.view_as(hidden_states), state_out
+
+
+def _fp32_residual(module: torch.nn.Module, args: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Promote the post-embedding stream before the first attention addition."""
+    return (args[0].float(), *args[1:])
 
 
 def _ensure_fused_weights(*args: Any, modules: tuple[torch.nn.Module, ...]) -> None:
@@ -2016,6 +2197,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         model_config.validate_low_precision()
 
         self.expert_weight_only = model_config.expert_weight_only
+        self.aligned_experts = model_config.aligned_experts
         self.ep_size = model_config.expert_model_parallel_size
         self.pg_collection = pg_collection
         subgroup_size = model_config.resolved_ep_hierarchical_group_size(self.ep_size)
@@ -2069,11 +2251,14 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             self._configure_projections(model_config)
         else:
             _mark_rwkv7s_fp32_tensors(self.hf)
-        if self.ep_size > 1:
+        if model_config.native_nvfp4_lora:
+            self.hf.model.layers[0].register_forward_pre_hook(_fp32_residual)
+        if self.ep_size > 1 or self.aligned_experts:
             for layer in self.hf.model.layers:
                 layer.mlp.forward = MethodType(_rwkv7s_ep_feed_forward, layer.mlp)
-                for param in layer.mlp.experts.parameters():
-                    param.allreduce = False
+                if self.ep_size > 1:
+                    for param in layer.mlp.experts.parameters():
+                        param.allreduce = False
 
         self.router_bias_update_rate = model_config.router_bias_update_rate
         self._router_expert_counts: list[torch.Tensor | None] = [None] * len(self.hf.model.layers)
@@ -2117,7 +2302,7 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         _mark_rwkv7s_fp32_tensors(self.hf)
         convert_module_to_dtype_except_fp32_marked(self.hf, torch.bfloat16)
         if (
-            model_config.expert_weight_only
+            model_config.aligned_experts
             or model_config.use_te_projections
             or model_config.use_flashinfer_grouped_experts
             or self.ep_group is not None
@@ -2147,15 +2332,24 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             elif isinstance(module, _RWKV7LoRALinear):
                 module._merged_weight_cache = None
 
-    def _invalidate_updated_weights(self) -> None:
+    def invalidate_updated_weights(self, *, release_frozen: bool = False) -> None:
+        """Invalidate merged adapters without repacking frozen experts on tenant changes.
+
+        Offloading also drops execution buffers. Rebuild lazily from resident
+        masters on the next forward, after the offload interval has ended.
+        """
         from megatron.bridge.peft.rwkv7 import _RWKV7LoRALinear
 
         if isinstance(self.hf.lm_head, _RWKV7LoRALinear):
             self.hf.lm_head._merged_weight_cache = None
         for layer in self.hf.model.layers:
             experts = layer.mlp.experts
+            if release_frozen and experts.native_nvfp4_lora:
+                for prefix in ("up", "up_t", "down", "down_t"):
+                    for suffix in ("fp4", "sf", "alpha"):
+                        setattr(experts, f"{prefix}_{suffix}", None)
             for name in ("up", "down"):
-                if getattr(experts, f"{name}_proj").requires_grad:
+                if release_frozen or getattr(experts, f"{name}_proj").requires_grad:
                     experts._weight_only_cache.pop(name, None)
             attn, shared = layer.linear_attn, layer.mlp.shared_experts
             for proj in (attn.r_proj, attn.k_proj, attn.v_proj, attn.o_proj, shared.up_proj, shared.down_proj):
@@ -2285,8 +2479,8 @@ class RWKV7SModel(_RWKV7ReplicaBase):
         """Finalize an optimizer step and apply the aux-loss-free router bias update."""
         # MCore writes flat parameter buffers without incrementing the individual
         # tensors' version counters. This hook runs after the step even at rate 0.
-        if apply_update and self.expert_weight_only:
-            self._invalidate_updated_weights()
+        if apply_update and self.aligned_experts:
+            self.invalidate_updated_weights()
         if self.router_bias_update_rate <= 0:
             return
         if not apply_update:

@@ -47,6 +47,8 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     """Automatically select FlashInfer grouped NVFP4 on SM12x when unset."""
     expert_weight_only: bool = False
     """Use BF16, W8A16 or mixed W4A16 experts with FlashRWKV2 dense projections and slot-ordered EP reduction."""
+    native_nvfp4_lora: bool = False
+    """Use per-token W4A4 interior experts, W8A16 edges and an FP32 residual stream for synchronized LoRA."""
     prepack_frozen_weights: bool = False
     """Keep execution copies of frozen FlashInfer projections for forward and dgrad."""
     shard_frozen_bf16_master: bool = False
@@ -67,6 +69,11 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
     def __post_init__(self) -> None:
         self.validate_low_precision()
 
+    @property
+    def aligned_experts(self) -> bool:
+        """Whether to share dense projections and slot-ordered route reduction with irwkv."""
+        return self.expert_weight_only or self.native_nvfp4_lora
+
     def validate_low_precision(self) -> None:
         """Validate the model-specific precision settings and enable their TE projections."""
         if self.low_precision_mode not in ("bf16", "fp8", "nvfp4_mixed", "nvfp4_all"):
@@ -75,13 +82,22 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
             raise ValueError("use_flashinfer_grouped_experts must be a bool or None.")
         if type(self.expert_weight_only) is not bool:
             raise ValueError("expert_weight_only must be a bool.")
-        if self.expert_weight_only:
+        if type(self.native_nvfp4_lora) is not bool:
+            raise ValueError("native_nvfp4_lora must be a bool.")
+        if self.native_nvfp4_lora:
+            if self.expert_weight_only or self.low_precision_mode != "nvfp4_mixed":
+                raise ValueError("native_nvfp4_lora requires nvfp4_mixed with expert_weight_only disabled.")
+            if self.hidden_size % 128 or self.resolved_hf_config()["moe_intermediate_size"] % 128:
+                raise ValueError("native_nvfp4_lora requires hidden_size and moe_intermediate_size divisible by 128.")
+            self.prepack_frozen_weights = True
+        if self.aligned_experts:
+            backend = "expert_weight_only" if self.expert_weight_only else "native_nvfp4_lora"
             if self.low_precision_mode not in ("bf16", "fp8", "nvfp4_mixed"):
                 raise ValueError("expert_weight_only requires low_precision_mode='bf16', 'fp8' or 'nvfp4_mixed'.")
             if self.use_flashinfer_grouped_experts is False:
-                raise ValueError("expert_weight_only requires FlashInfer grouped experts.")
+                raise ValueError(f"{backend} requires FlashInfer grouped experts.")
             if self.ep_all_to_all_fp8 or self.ep_all_to_all_fp8_combine:
-                raise ValueError("expert_weight_only requires ep_all_to_all_fp8 and ep_all_to_all_fp8_combine off.")
+                raise ValueError(f"{backend} requires ep_all_to_all_fp8 and ep_all_to_all_fp8_combine off.")
         if type(self.prepack_frozen_weights) is not bool:
             raise ValueError("prepack_frozen_weights must be a bool.")
         if type(self.shard_frozen_bf16_master) is not bool:
@@ -108,7 +124,7 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
 
     def resolved_use_flashinfer_grouped_experts(self, device: torch.device | None = None) -> bool:
         """Resolve automatic grouped expert selection on the execution device."""
-        if self.expert_weight_only:
+        if self.aligned_experts:
             return True
         if self.use_flashinfer_grouped_experts is not None:
             return self.use_flashinfer_grouped_experts
@@ -124,7 +140,7 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
         """Resolve the wire precision from the explicit override or projection settings."""
         if self.ep_all_to_all_fp8 is not None:
             return self.ep_all_to_all_fp8
-        return not self.expert_weight_only and self.low_precision_mode != "bf16" and self.use_te_projections
+        return not self.aligned_experts and self.low_precision_mode != "bf16" and self.use_te_projections
 
     def resolved_ep_all_to_all_fp8_combine(self) -> bool:
         """Resolve the FP8 wire setting for combine forward and dispatch backward."""
