@@ -901,6 +901,81 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
         torch.testing.assert_close(model(tokens), expected, rtol=0, atol=0)
 
 
+def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.MonkeyPatch) -> None:
+    from flashrwkv2 import cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
+
+    from megatron.bridge.models.rwkv7s.modeling_rwkv7s import _expert_offsets, _packed_weight
+
+    if torch.cuda.get_device_capability() < (12, 0):
+        pytest.skip("Requires SM120+")
+    pytest.importorskip("flashinfer")
+    torch.manual_seed(2026)
+    config = _tiny_rwkv7s_config(two_round=True)
+    config.moe_intermediate_size = 128
+    cfg = replace(
+        RWKV7SBridge().hf_config_to_model_config(config),
+        native_nvfp4_lora=True,
+        checkpoint_layers=True,
+    )
+    model = RWKV7SModel(cfg, None).cuda().train()
+    _perturb_zero_init_weights(model, loop_gate_value=0.125)
+    bank = model.hf.model.layers[1].mlp.experts
+    with torch.no_grad():
+        bank.down_proj.normal_(std=0.02)
+    RWKV7SLoRA(dim=8, expert_dim=8)(model)
+    packed = bank.up_fp4
+    model.invalidate_updated_weights()
+    assert bank.up_fp4 is packed
+    model.invalidate_updated_weights(release_frozen=True)
+    assert bank.up_fp4 is bank.up_t_fp4 is bank.down_fp4 is bank.down_t_fp4 is None
+    ids = torch.zeros(19, device="cuda", dtype=torch.long)
+    x = torch.randn(19, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.inference_mode():
+        baseline = bank._run_local(x, ids)
+    assert torch.equal(packed, bank.up_fp4)
+    assert not torch.is_inference(bank.down_t_fp4)
+    monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
+    from flashinfer import nvfp4_kv_dequantize
+
+    # Hold the input and the frozen W4A4 up projection fixed. Evaluate the
+    # induced change through ReLU² and the decoded down bank in FP32.
+    ptr = _expert_offsets(ids, bank.local_num_experts)
+    up = cmix_grouped_nvfp4_mm(x.detach(), _packed_weight(bank, "up"), *cmix_grouped_nvfp4_layout(ids, ptr))
+    codes, scales, alpha = bank._weight_only_pack("down", bank.down_proj)
+    down = nvfp4_kv_dequantize(codes.flatten(0, 1), scales, alpha.new_ones(1))
+    down = down.view_as(bank.down_proj)[0].float() * alpha[0]
+
+    def delta(rows: torch.Tensor, adapter: torch.nn.Module) -> torch.Tensor:
+        return (rows @ adapter.lora_A[0].float().T @ adapter.lora_B[0].float().T) * adapter.scaling
+
+    def cosine(a: torch.Tensor, b: torch.Tensor) -> float:
+        return torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
+
+    opt = torch.optim.AdamW([*bank.up_lora.parameters(), *bank.down_lora.parameters()], lr=1e-4)
+    for step in range(3):
+        opt.zero_grad(set_to_none=True)
+        out = bank._run_local(x, ids)
+        assert out.dtype == torch.float32
+        assert torch.equal(out[:1], bank._run_local(x[:1], ids[:1]))
+        activated = (up + delta(x.detach().float(), bank.up_lora)).relu().square()
+        expected = (activated - up.relu().square()) @ down.T + delta(activated, bank.down_lora)
+        if step:
+            assert cosine(out - baseline, expected) > 0.98
+        grad = torch.randn_like(out)
+        factors = (bank.up_lora.lora_B, bank.down_lora.lora_B)
+        target = torch.autograd.grad(expected, factors, grad)
+        x.grad = None
+        out.backward(grad)
+        for factor, want in zip(factors, target, strict=True):
+            assert cosine(factor.grad, want) > 0.95
+        assert x.grad.isfinite().all() and x.grad.count_nonzero()
+        for adapter in (bank.up_lora, bank.down_lora):
+            assert adapter.lora_B.grad.isfinite().all() and adapter.lora_B.grad.count_nonzero()
+            if step:
+                assert adapter.lora_A.grad.isfinite().all() and adapter.lora_A.grad.count_nonzero()
+        opt.step()
+
+
 def test_rwkv7s_flashinfer_mixed_expert_lora() -> None:
     if torch.cuda.get_device_capability() < (12, 0):
         pytest.skip("Requires SM120+")

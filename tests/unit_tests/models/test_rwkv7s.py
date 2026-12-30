@@ -1924,6 +1924,23 @@ def test_weight_only_precision_config(hf_config, mode):
             replace(cfg, **override)
 
 
+def test_native_nvfp4_lora_config(hf_config):
+    cfg = replace(_native_bf16_config(hf_config), low_precision_mode="nvfp4_mixed", native_nvfp4_lora=True)
+    restored = RWKV7SModelConfig.from_dict(cfg.as_dict())
+    assert restored.prepack_frozen_weights and restored.aligned_experts and not restored.expert_weight_only
+    assert restored.resolved_use_flashinfer_grouped_experts()
+    assert not restored.resolved_ep_all_to_all_fp8()
+    assert not restored.resolved_ep_all_to_all_fp8_combine()
+    for override in (
+        {"low_precision_mode": "bf16"},
+        {"expert_weight_only": True},
+        {"use_flashinfer_grouped_experts": False},
+        {"ep_all_to_all_fp8": True},
+    ):
+        with pytest.raises(ValueError, match="native_nvfp4_lora"):
+            replace(cfg, **override)
+
+
 def test_flashinfer_selection(hf_config):
     cfg = replace(_native_bf16_config(hf_config), low_precision_mode="nvfp4_all")
     assert cfg.checkpoint_strategy == "all" and cfg.wkv_checkpoint_interval == 16
