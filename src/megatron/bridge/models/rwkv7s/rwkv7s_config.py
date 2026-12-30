@@ -87,6 +87,8 @@ class RWKV7SModelConfig(RWKV7ModelConfig):
         if self.native_nvfp4_lora:
             if self.expert_weight_only or self.low_precision_mode != "nvfp4_mixed":
                 raise ValueError("native_nvfp4_lora requires nvfp4_mixed with expert_weight_only disabled.")
+            if self.hidden_size % 128 or self.resolved_hf_config()["moe_intermediate_size"] % 128:
+                raise ValueError("native_nvfp4_lora requires hidden_size and moe_intermediate_size divisible by 128.")
             self.prepack_frozen_weights = True
         if self.aligned_experts:
             backend = "expert_weight_only" if self.expert_weight_only else "native_nvfp4_lora"
