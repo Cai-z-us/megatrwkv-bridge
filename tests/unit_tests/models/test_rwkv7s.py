@@ -2073,16 +2073,23 @@ def test_weight_only_expert_update(
         outputs = []
         for i, w in enumerate(weight):
             xi = rows[ids == i]
-            base = F.linear(xi.float(), w.float()) * scale[i]
-            h = F.linear(xi.float(), a[i].float()).bfloat16()
+            high = xi.bfloat16()
+            base = F.linear(high.float(), w.float()) * scale[i]
+            if name == "down":
+                low = (xi - high).detach().bfloat16()
+                base = base + F.linear(low.float(), w.float()) * scale[i]
+            h = F.linear(xi.bfloat16().float(), a[i].float()).bfloat16()
             residual = F.linear(h.float(), adapter.lora_B[i].float()) * adapter.scaling
-            outputs.append((base + residual).bfloat16())
+            outputs.append(base + residual)
         return torch.cat(outputs)
 
-    hidden = project(x, "up").float().relu().square().bfloat16()
+    up = project(x, "up")
+    # Both backward GEMMs consume BF16 dY, while the forward stays FP32.
+    up.register_hook(lambda grad: grad.bfloat16().float())
+    hidden = up.relu().square()
     expected = project(hidden, "down")
     params = (x, *bank.up_lora.parameters(), *bank.down_lora.parameters())
-    dy = torch.randn_like(expected)
+    dy = torch.randn_like(expected, dtype=torch.bfloat16).float()
     grads = torch.autograd.grad(expected, params, dy)
     with (
         patch.object(modeling, "_quantize_expert_fp8", wraps=modeling._quantize_expert_fp8) as pack,

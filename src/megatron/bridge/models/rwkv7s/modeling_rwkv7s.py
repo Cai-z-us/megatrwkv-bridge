@@ -704,7 +704,7 @@ class _EPDispatch:
         self.weights = weights
         self.slot_layout = slot_layout
         self.token_indices = token_indices
-        # Weight-only experts send unweighted BF16 routes back through every EP level.
+        # Weight-only experts send unweighted routes back through every EP level.
         # Only the token owner has the original slot order and the FP32 router weights.
         self.return_routes = slot_layout is not None or weights is None
         self.group = group
@@ -1482,14 +1482,28 @@ def _weight_only_mm(
     else:
         decoded = _flashinfer_op("nvfp4_kv_dequantize")(codes.flatten(0, 1), blocks, scale.new_ones(1))
         decoded = decoded.view(*codes.shape[:2], -1)
-    # Round only once, after the per-expert base scale and the independent LoRA update.
-    dtype = torch.float32 if scale is not None or residual is not None else torch.bfloat16
-    out: torch.Tensor = _grouped_bf16(x, decoded.mT if transpose else decoded, indptr, out_dtype=dtype)
-    if scale is not None:
-        out.mul_(scale.index_select(0, expert_ids))
+    # Keep the low bits of ReLU² as a second BF16 operand. Both products
+    # share the decoded bank and use separate FP32 accumulators.
+    weight = decoded.mT if transpose else decoded
+    wide = residual is not None or x.dtype == torch.float32
+    dtype = torch.float32 if scale is not None or wide else torch.bfloat16
+    high = x.bfloat16()
+    out = _grouped_bf16(high, weight, indptr, out_dtype=dtype)
+    factors = scale.index_select(0, expert_ids) if scale is not None else None
+    if x.dtype == torch.float32:
+        low = (x - high).bfloat16()
+        correction = _grouped_bf16(low, weight, indptr, out_dtype=dtype)
+        if blocks is None and factors is not None:
+            # cuTile applies the per-expert FP8 scale inside each GEMM.
+            out.mul_(factors)
+            correction.mul_(factors)
+            factors = None
+        out.add_(correction)
+    if factors is not None:
+        out.mul_(factors)
     if residual is not None:
         out.add_(residual)
-    return out.bfloat16()
+    return out if wide else out.bfloat16()
 
 
 class _GroupedWeightOnlyFn(torch.autograd.Function):
@@ -1513,6 +1527,7 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
         from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad
 
         x, indptr, expert_ids, codes, blocks, scale = ctx.saved_tensors
+        grad = grad.bfloat16()
         dx = None
         if ctx.needs_input_grad[0]:
             dx = _weight_only_mm(grad, (codes, blocks, scale), indptr, expert_ids, transpose=True)
@@ -1681,7 +1696,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                 if lora is not None and lora._adapter_enabled:
                     # Direct grouped execution bypasses the adapter's DDP forward pre-hook.
                     ensure_params_ready((lora.lora_A, lora.lora_B))
-                    residual = lora._forward_grouped(x, indptr, out_dtype=torch.float32)
+                    residual = lora._forward_grouped(x.bfloat16(), indptr, out_dtype=torch.float32)
                 result: torch.Tensor = _GroupedWeightOnlyFn.apply(x, weight, indptr, expert_ids, pack, residual)
                 return result.float() if name == "up" else result
             if precision in ("nvfp4_mixed", "nvfp4_all"):
@@ -1717,6 +1732,8 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             return out if lora is None else out + lora(x, m_indptr=indptr)
 
         activated = project("up", routed).relu().square()
+        if self.expert_weight_only and self.up_lora is not None and self.up_lora._adapter_enabled:
+            return project("down", activated)
         return project("down", activated.to(routed.dtype))
 
 
