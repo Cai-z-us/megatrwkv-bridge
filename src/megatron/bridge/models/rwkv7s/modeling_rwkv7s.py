@@ -956,6 +956,7 @@ class _Rwkv7sEPExperts(torch.nn.Module):
     local_num_experts: int
     expert_weight_only: bool = False
     native_nvfp4_lora: bool = False
+    native_nvfp4_edge: bool = False
 
     @property
     def aligned_experts(self) -> bool:
@@ -1387,17 +1388,18 @@ class _PerTokenNVFP4GroupedFn(torch.autograd.Function):
     def forward(
         ctx: Any,
         x: torch.Tensor,
-        weight: _NVFP4,
-        transpose: _NVFP4,
+        weight: _WeightOnlyPack,
+        transpose: _NVFP4 | None,
         layout: tuple[torch.Tensor, ...],
         indptr: torch.Tensor,
         base_up: torch.Tensor | None,
         a: torch.Tensor | None,
         b: torch.Tensor | None,
         scaling: float,
+        expert_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         from flashrwkv2 import (
-            cmix_grouped_nvfp4_down,
+            cmix_grouped_lora_down,
             cmix_grouped_nvfp4_mm,
             cmix_routed_lora_expand,
             cmix_routed_lora_h,
@@ -1408,18 +1410,21 @@ class _PerTokenNVFP4GroupedFn(torch.autograd.Function):
         block = slots.numel() // groups.numel() if groups.numel() else 16
         h = cmix_routed_lora_h(x, a, *routing, block_size=block, top_k=1) if a is not None else None
         if base_up is None:
-            frozen = cmix_grouped_nvfp4_mm(x, weight, *layout)
-            ctx.mark_non_differentiable(frozen)
-            if b is None:
-                y = frozen.relu().square()
+            if transpose is not None:
+                y, frozen = cmix_grouped_nvfp4_mm(x, weight, *layout, up_lora=(h, b, scaling))
             else:
-                y = cmix_routed_lora_expand(
-                    h, b, frozen, *routing, block_size=block, scaling=scaling, relu_squared=True
+                up = _weight_only_mm(x, weight, indptr, expert_ids, wide=True)
+                y, frozen = cmix_routed_lora_expand(
+                    h, b, up, *routing, block_size=block, scaling=scaling, relu_squared=True, split_output=True
                 )
+            ctx.mark_non_differentiable(frozen)
         else:
             frozen = None
-            y = cmix_grouped_nvfp4_down(x, base_up, weight, layout, h, b, scaling)
-        ctx.save_for_backward(x, y if base_up is None else None, h, a, b, indptr, *transpose, *layout)
+            y = cmix_grouped_lora_down(base_up, weight, *routing, block, h, b, scaling)
+        ctx.native = transpose is not None
+        ctx.save_for_backward(
+            x, y if base_up is None else None, h, a, b, indptr, expert_ids, *(transpose or weight), *layout
+        )
         ctx.scaling = scaling
         ctx.set_materialize_grads(False)
         return y, frozen
@@ -1428,33 +1433,41 @@ class _PerTokenNVFP4GroupedFn(torch.autograd.Function):
     def backward(ctx: Any, dy: torch.Tensor, _frozen: None) -> tuple[torch.Tensor | None, ...]:
         from flashrwkv2 import cmix_grouped_nvfp4_mm
 
-        from megatron.bridge.peft.rwkv7 import _grouped_bf16, _grouped_lora_wgrad
+        from megatron.bridge.peft.rwkv7 import _grouped_lora_dgrad, _grouped_lora_wgrad
 
-        x, activated, h, a, b, indptr, w, sf, alpha, *layout = ctx.saved_tensors
+        x, activated, h, a, b, indptr, expert_ids, w, sf, alpha, *layout = ctx.saved_tensors
         if activated is not None and activated.numel():
             # sqrt(ReLU(z)^2) recovers ReLU(z) without saving another activation.
-            grad = torch.empty_like(activated, dtype=torch.bfloat16)
+            grad = torch.empty_like(activated)
             _relu_squared_grad[(triton.cdiv(grad.numel(), 1024),)](
                 dy.contiguous(), activated, grad, grad.numel(), 1024
             )
         else:
-            grad = dy.bfloat16().contiguous()
+            grad = dy.contiguous()
         dx = da = db = adapter = None
         if b is not None:
             if ctx.needs_input_grad[0] or ctx.needs_input_grad[6]:
-                dh = _grouped_bf16(grad, b.mT, indptr, out_dtype=torch.float32)
-                if ctx.scaling != 1.0:
-                    dh.mul_(ctx.scaling)
-                dh = dh.bfloat16()
+                dh = _grouped_lora_dgrad(grad, b, layout, scale=ctx.scaling)
                 if ctx.needs_input_grad[6]:
-                    da = _grouped_lora_wgrad(dh, x, indptr)
+                    da = _grouped_lora_wgrad(dh, x, indptr, out_dtype=a.dtype)
                 if ctx.needs_input_grad[0]:
-                    adapter = _grouped_bf16(dh, a.mT, indptr, out_dtype=x.dtype)
+                    adapter = _grouped_lora_dgrad(dh, a, layout)
             if ctx.needs_input_grad[7]:
-                db = _grouped_lora_wgrad(grad, h, indptr, scale=ctx.scaling)
+                db = _grouped_lora_wgrad(grad, h, indptr, scale=ctx.scaling, out_dtype=b.dtype)
         if ctx.needs_input_grad[0]:
-            dx = cmix_grouped_nvfp4_mm(grad, (w, sf, alpha), *layout, out_dtype=x.dtype, adapter=adapter)
-        return dx, None, None, None, None, None, da, db, None
+            if ctx.native:
+                dx = cmix_grouped_nvfp4_mm(grad, (w, sf, alpha), *layout, out_dtype=x.dtype, adapter=adapter)
+            else:
+                dx = _weight_only_mm(
+                    grad.bfloat16(),
+                    (w, sf, alpha),
+                    indptr,
+                    expert_ids,
+                    transpose=True,
+                    residual=adapter,
+                    wide=x.dtype == torch.float32,
+                )
+        return dx, None, None, None, None, None, da, db, None, None
 
 
 class _PrepackedNVFP4GroupedFn(torch.autograd.Function):
@@ -1638,16 +1651,11 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
 
 class _GroupedBF16Fn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor, indptr: torch.Tensor, wide: bool) -> torch.Tensor:
+    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor, indptr: torch.Tensor) -> torch.Tensor:
         from megatron.bridge.peft.rwkv7 import _grouped_bf16
 
-        high = x.bfloat16()
         ctx.save_for_backward(x if weight.requires_grad else None, weight, indptr)
-        ctx.input_dtype = x.dtype
-        dtype = torch.float32 if wide else torch.bfloat16
-        out = _grouped_bf16(high, weight, indptr, out_dtype=dtype)
-        if x.dtype == torch.float32:
-            out.add_(_grouped_bf16((x - high).bfloat16(), weight, indptr, out_dtype=dtype))
+        out: torch.Tensor = _grouped_bf16(x, weight, indptr)
         return out
 
     @staticmethod
@@ -1655,10 +1663,8 @@ class _GroupedBF16Fn(torch.autograd.Function):
         from megatron.bridge.peft.rwkv7 import _grouped_bf16, _grouped_lora_wgrad
 
         x, weight, indptr = ctx.saved_tensors
-        dy = grad.bfloat16().contiguous()
-        dw = _grouped_lora_wgrad(dy, x, indptr) if x is not None else None
-        dx = _grouped_bf16(dy, weight.mT, indptr, out_dtype=ctx.input_dtype) if ctx.needs_input_grad[0] else None
-        return dx, dw, None, None
+        dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
+        return _grouped_bf16(grad, weight.mT, indptr), dw, None
 
 
 class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
@@ -1788,47 +1794,25 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                 return None, None, 1.0
             ensure_params_ready((module.lora_A, module.lora_B))
             a = _GroupedNoRA.apply(module.lora_A) if module.use_nora and routed.size(0) else module.lora_A
-            return a.bfloat16(), module.lora_B.bfloat16(), module.scaling
+            return a, module.lora_B, module.scaling
 
-        if self.native_nvfp4_lora:
-            layout = cmix_grouped_nvfp4_layout(expert_ids, indptr)
+        layout = cmix_grouped_nvfp4_layout(expert_ids, indptr)
 
-            def native(name: str, x: torch.Tensor, frozen: torch.Tensor | None = None):
+        def native(name: str, x: torch.Tensor, frozen: torch.Tensor | None = None):
+            if self.native_nvfp4_lora:
                 if getattr(self, f"{name}_fp4") is None:
                     self.refresh_nvfp4_cache(name)
-                return _PerTokenNVFP4GroupedFn.apply(
-                    x,
-                    _packed_weight(self, name),
-                    _packed_weight(self, f"{name}_t"),
-                    layout,
-                    indptr,
-                    frozen,
-                    *factors(getattr(self, f"{name}_lora")),
-                )
+                weight = _packed_weight(self, name)
+                transpose = _packed_weight(self, f"{name}_t")
+            else:
+                weight = self._weight_only_pack(name, getattr(self, f"{name}_proj"))
+                transpose = None
+            return _PerTokenNVFP4GroupedFn.apply(
+                x, weight, transpose, layout, indptr, frozen, *factors(getattr(self, f"{name}_lora")), expert_ids
+            )
 
-            activated, up = native("up", routed)
-            return native("down", activated, up)[0]
-
-        def project(name: str, x: torch.Tensor) -> torch.Tensor:
-            weight = getattr(self, f"{name}_proj")
-            pack = self._weight_only_pack(name, weight)
-            return _GroupedWeightOnlyFn.apply(x, weight, indptr, expert_ids, pack, None, True)
-
-        def adapt(base: torch.Tensor, x: torch.Tensor, module: _RWKV7SGroupedLoRA | None) -> torch.Tensor:
-            a, b, scaling = factors(module)
-            if a is None:
-                return base
-            h = _GroupedBF16Fn.apply(x, a, indptr, True)
-            y = _GroupedBF16Fn.apply(h, b, indptr, True)
-            return base + (y if scaling == 1.0 else y * scaling)
-
-        up = project("up", routed)
-        activated = adapt(up, routed, self.up_lora).relu().square()
-        # Keep the frozen result fixed even at a BF16 rounding boundary.
-        # Differentiate the real activation once, through the correction.
-        frozen = up.detach().relu().square()
-        delta = adapt(project("down", activated - frozen), activated, self.down_lora)
-        return project("down", frozen) + delta
+        activated, up = native("up", routed)
+        return native("down", activated, up)[0]
 
     def _run_local(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
         bf16 = self.up_precision == self.down_precision == "bf16"
@@ -1901,7 +1885,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                     if getattr(self, f"{name}_bf16") is None:
                         self.refresh_nvfp4_cache(name)
                     weight = getattr(self, f"{name}_bf16")
-                out = _GroupedBF16Fn.apply(x, weight, indptr, False)
+                out = _GroupedBF16Fn.apply(x, weight, indptr)
             return out if lora is None else out + lora(x, m_indptr=indptr)
 
         activated = project("up", routed).relu().square()

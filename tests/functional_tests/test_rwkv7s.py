@@ -917,11 +917,14 @@ def test_rwkv7s_lora_weight_grad_retains_rank_remainder() -> None:
         assert torch.equal(dw[2], dw[0])
 
 
-@pytest.mark.parametrize("lr", [1e-4, 1.2e-5])
-def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.MonkeyPatch, lr: float) -> None:
+@pytest.mark.parametrize("lr, use_nora", [(1e-4, False), (1.2e-5, False), (1e-6, False), (1e-6, True)])
+def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(
+    monkeypatch: pytest.MonkeyPatch, lr: float, use_nora: bool
+) -> None:
     from flashrwkv2 import cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
 
     from megatron.bridge.models.rwkv7s.modeling_rwkv7s import _expert_offsets, _packed_weight
+    from megatron.bridge.peft.rwkv7 import _grouped_lora_dgrad
 
     if torch.cuda.get_device_capability() < (12, 0):
         pytest.skip("Requires SM120+")
@@ -939,7 +942,10 @@ def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.Monkey
     bank = model.hf.model.layers[1].mlp.experts
     with torch.no_grad():
         bank.down_proj.normal_(std=0.02)
-    RWKV7SLoRA(dim=8, expert_dim=8)(model)
+    RWKV7SLoRA(dim=8, expert_dim=8, use_nora=use_nora)(model)
+    for layer in model.hf.model.layers:
+        for adapter in (layer.mlp.experts.up_lora, layer.mlp.experts.down_lora):
+            assert adapter.lora_A.dtype == adapter.lora_B.dtype == torch.float32
     packed = bank.up_fp4
     model.invalidate_updated_weights()
     assert bank.up_fp4 is packed
@@ -948,9 +954,16 @@ def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.Monkey
     counts = (19, 0, 37, 9)
     ids = torch.arange(4, device="cuda").repeat_interleave(torch.tensor(counts, device="cuda"))
     x = torch.randn(sum(counts), config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    layout = cmix_grouped_nvfp4_layout(ids, _expert_offsets(ids, 4))
+    dy = torch.tensor([1.0, -1.0], device=x.device).repeat(len(ids), 1)
+    w = torch.tensor([1 + 2**-12, 1 - 2**-12], device=x.device).view(1, 2, 1).repeat(4, 1, 8)
+    assert torch.all(_grouped_lora_dgrad(dy, w, layout) == 2**-11)
     with torch.inference_mode():
         baseline = bank._run_local(x, ids)
         assert bank._run_local(x[:0], ids[:0]).shape == x[:0].shape
+    factors = [*bank.up_lora.parameters(), *bank.down_lora.parameters()]
+    empty_grads = torch.autograd.grad(bank._run_local(x[:0], ids[:0]).sum(), factors)
+    assert all(not g.count_nonzero() for g in empty_grads)
     assert torch.equal(packed, bank.up_fp4)
     assert not torch.is_inference(bank.down_t_fp4)
     monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
@@ -971,14 +984,14 @@ def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.Monkey
         return torch.cat([part @ w.float().T for part, w in zip(rows.split(counts), weights, strict=True)])
 
     def delta(rows: torch.Tensor, adapter: torch.nn.Module) -> torch.Tensor:
-        return project(project(rows, adapter.lora_A), adapter.lora_B) * adapter.scaling
+        return project(project(rows, adapter.effective_a()), adapter.lora_B) * adapter.scaling
 
     up_weight, down = decoded("up"), decoded("down")
 
     def cosine(a: torch.Tensor, b: torch.Tensor) -> float:
         return torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
 
-    opt = torch.optim.AdamW([*bank.up_lora.parameters(), *bank.down_lora.parameters()], lr=lr)
+    opt = torch.optim.AdamW(factors, lr=lr, weight_decay=0.0)
     for step in range(3):
         opt.zero_grad(set_to_none=True)
         out = bank._run_local(x, ids)
@@ -987,8 +1000,10 @@ def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.Monkey
         ref_x = x.detach().float().requires_grad_()
         # The straight-through derivative uses the original decoded bank.
         ref_up = up + project(ref_x - ref_x.detach(), up_weight)
-        activated = (ref_up + delta(ref_x, bank.up_lora)).relu().square()
-        expected = project(activated - up.relu().square(), down) + delta(activated, bank.down_lora)
+        # Evaluate the subtraction independently in double precision.
+        activated = (ref_up.double() + delta(ref_x, bank.up_lora)).relu().square()
+        change = (activated - up.double().relu().square()).float()
+        expected = project(change, down) + delta(activated.float(), bank.down_lora)
         if step:
             assert cosine(out - baseline, expected) > 0.99999
         grad = torch.randn_like(out)
@@ -1008,7 +1023,13 @@ def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.Monkey
             assert adapter.lora_B.grad.isfinite().all() and adapter.lora_B.grad.count_nonzero()
             if step:
                 assert adapter.lora_A.grad.isfinite().all() and adapter.lora_A.grad.count_nonzero()
+        before = bank.up_lora.lora_A.detach().clone()
         opt.step()
+        if step:
+            changed = bank.up_lora.lora_A != before
+            assert not changed[1].any()
+            active = bank.up_lora.lora_A.grad != 0
+            assert (active & changed & (bank.up_lora.lora_A.bfloat16() == before.bfloat16())).any()
 
     for disabled, active in ((bank.up_lora, bank.down_lora), (bank.down_lora, bank.up_lora)):
         opt.zero_grad(set_to_none=True)
