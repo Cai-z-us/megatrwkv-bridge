@@ -1470,25 +1470,30 @@ def _weight_only_mm(
     expert_ids: torch.Tensor,
     *,
     transpose: bool = False,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     from megatron.bridge.peft.rwkv7 import _grouped_bf16
 
     codes, blocks, scale = pack
     if scale is None:
-        result: torch.Tensor = _grouped_bf16(x, codes.mT if transpose else codes, indptr)
-        return result
-    if blocks is None:
+        decoded = codes
+    elif blocks is None:
         decoded = codes.bfloat16()
     else:
         decoded = _flashinfer_op("nvfp4_kv_dequantize")(codes.flatten(0, 1), blocks, scale.new_ones(1))
         decoded = decoded.view(*codes.shape[:2], -1)
-    out: torch.Tensor = _grouped_bf16(x, decoded.mT if transpose else decoded, indptr, out_dtype=torch.float32)
-    # cuTile W4A16 and W8A16 scale the FP32 accumulator before rounding each GEMM output to BF16.
-    return out.mul_(scale.index_select(0, expert_ids)).bfloat16()
+    # Round only once, after the per-expert base scale and the independent LoRA update.
+    dtype = torch.float32 if scale is not None or residual is not None else torch.bfloat16
+    out: torch.Tensor = _grouped_bf16(x, decoded.mT if transpose else decoded, indptr, out_dtype=dtype)
+    if scale is not None:
+        out.mul_(scale.index_select(0, expert_ids))
+    if residual is not None:
+        out.add_(residual)
+    return out.bfloat16()
 
 
 class _GroupedWeightOnlyFn(torch.autograd.Function):
-    """Replay the same packed codes for dX and apply a straight-through weight gradient."""
+    """Replay the packed base for dX and compute dW only for trainable masters."""
 
     @staticmethod
     def forward(
@@ -1498,38 +1503,21 @@ class _GroupedWeightOnlyFn(torch.autograd.Function):
         indptr: torch.Tensor,
         expert_ids: torch.Tensor,
         pack: _WeightOnlyPack,
-        a: torch.Tensor | None,
-        b: torch.Tensor | None,
-        use_nora: bool,
-        scaling: float,
+        residual: torch.Tensor | None,
     ) -> torch.Tensor:
-        ctx.save_for_backward(x if master.requires_grad or a is not None else None, indptr, expert_ids, a, b, *pack)
-        ctx.use_nora, ctx.scaling = use_nora, scaling
-        return _weight_only_mm(x, pack, indptr, expert_ids)
+        ctx.save_for_backward(x if master.requires_grad else None, indptr, expert_ids, *pack)
+        return _weight_only_mm(x, pack, indptr, expert_ids, residual=residual)
 
     @staticmethod
     def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
-        from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad, _normalize_nora_a
+        from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad
 
-        x, indptr, expert_ids, a, b, codes, blocks, scale = ctx.saved_tensors
-        dx = da = db = None
+        x, indptr, expert_ids, codes, blocks, scale = ctx.saved_tensors
+        dx = None
         if ctx.needs_input_grad[0]:
             dx = _weight_only_mm(grad, (codes, blocks, scale), indptr, expert_ids, transpose=True)
         dw = _grouped_lora_wgrad(grad, x, indptr) if x is not None else None
-        if a is not None:
-            # Differentiate B @ A without rebuilding the full merged bank.
-            assert dw is not None
-            with torch.autocast(grad.device.type, enabled=False):
-                d = dw.float().mul_(ctx.scaling)
-                da = torch.bmm(b.float().mT, d)
-                a = a.detach().float()
-                if ctx.use_nora:
-                    with torch.enable_grad():
-                        normalized = _normalize_nora_a(a.requires_grad_())
-                    (da,) = torch.autograd.grad(normalized, a, da)
-                    a = normalized.detach()
-                db = torch.bmm(d, a.mT)
-        return dx, dw if ctx.needs_input_grad[1] else None, None, None, None, da, db, None, None
+        return dx, dw, None, None, None, grad if ctx.needs_input_grad[5] else None
 
 
 class _GroupedBF16Fn(torch.autograd.Function):
@@ -1637,33 +1625,27 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             merge(weight, lora.delta_weight(first + i))
         self.refresh_nvfp4_cache(name)
 
-    def _weight_only_pack(self, name: str, master: torch.Tensor, lora: _RWKV7SGroupedLoRA | None) -> _WeightOnlyPack:
-        from megatron.bridge.peft.rwkv7 import _merge_expert_weights, _weight_versions
+    def _weight_only_pack(self, name: str, master: torch.Tensor) -> _WeightOnlyPack:
+        from megatron.bridge.peft.rwkv7 import _weight_versions
 
         precision = getattr(self, f"{name}_precision")
-        if precision == "bf16" and lora is None and self.master_group is None:
+        if precision == "bf16" and self.master_group is None:
             # The full BF16 master is already the execution weight.
             ensure_params_ready((master,))
             return master, None, None
-        params = (master,) if lora is None else (master, lora.lora_A, lora.lora_B)
         cached = self._weight_only_cache.get(name)
         if cached is not None:
-            if cached[0] == _weight_versions(*params):
+            if cached[0] == _weight_versions(master):
                 return cached[1]
             # Drop stale codes before allocating their replacement after a direct optimizer step.
             del self._weight_only_cache[name], cached
         # A rollout can populate the cache under inference_mode before training
         # saves these tensors for backward. Keep only the execution weights across calls.
         with torch.inference_mode(False), torch.no_grad():
-            # The grouped adapter's forward pre-hook does not run on this path.
-            ensure_params_ready(params)
+            ensure_params_ready((master,))
             weight = _gather_master_rows(master, self.master_group)
-            if lora is not None:
-                weight = _merge_expert_weights(
-                    weight, lora.lora_A, lora.lora_B, use_nora=lora.use_nora, scaling=lora.scaling
-                )
             pack = _pack_weight_only_experts(weight, precision)
-        self._weight_only_cache[name] = (_weight_versions(*params), pack)
+        self._weight_only_cache[name] = (_weight_versions(master), pack)
         return pack
 
     def _run_local(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
@@ -1694,15 +1676,13 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
             precision = getattr(self, f"{name}_precision")
             lora = self.up_lora if name == "up" else self.down_lora
             if self.expert_weight_only:
-                if lora is not None and not lora._adapter_enabled:
-                    lora = None
-                pack = self._weight_only_pack(name, weight, lora)
-                factors = (
-                    (lora.lora_A, lora.lora_B, lora.use_nora, lora.scaling)
-                    if lora is not None
-                    else (None, None, False, 1.0)
-                )
-                result: torch.Tensor = _GroupedWeightOnlyFn.apply(x, weight, indptr, expert_ids, pack, *factors)
+                pack = self._weight_only_pack(name, weight)
+                residual = None
+                if lora is not None and lora._adapter_enabled:
+                    # Direct grouped execution bypasses the adapter's DDP forward pre-hook.
+                    ensure_params_ready((lora.lora_A, lora.lora_B))
+                    residual = lora._forward_grouped(x, indptr, out_dtype=torch.float32)
+                result: torch.Tensor = _GroupedWeightOnlyFn.apply(x, weight, indptr, expert_ids, pack, residual)
                 return result.float() if name == "up" else result
             if precision in ("nvfp4_mixed", "nvfp4_all"):
                 if not self._uses_nvfp4(name):
@@ -2174,13 +2154,9 @@ class RWKV7SModel(_RWKV7ReplicaBase):
             self.hf.lm_head._merged_weight_cache = None
         for layer in self.hf.model.layers:
             experts = layer.mlp.experts
-            if (
-                experts.up_proj.requires_grad
-                or experts.down_proj.requires_grad
-                or experts.up_lora is not None
-                or experts.down_lora is not None
-            ):
-                experts._weight_only_cache.clear()
+            for name in ("up", "down"):
+                if getattr(experts, f"{name}_proj").requires_grad:
+                    experts._weight_only_cache.pop(name, None)
             attn, shared = layer.linear_attn, layer.mlp.shared_experts
             for proj in (attn.r_proj, attn.k_proj, attn.v_proj, attn.o_proj, shared.up_proj, shared.down_proj):
                 if isinstance(proj, _RWKV7LoRALinear):

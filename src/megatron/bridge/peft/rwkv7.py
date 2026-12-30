@@ -72,6 +72,7 @@ if triton is not None:
         BN: tl.constexpr,
         BK: tl.constexpr,
         BM: tl.constexpr,
+        SCALE: tl.constexpr,
     ) -> None:
         e = tl.program_id(2)
         start = tl.load(m_indptr + e)
@@ -84,7 +85,7 @@ if triton is not None:
             dy = tl.load(grad_out + m[:, None] * N + n[None, :], (m[:, None] < end) & (n[None, :] < N), 0)
             x = tl.load(inp + m[:, None] * K + k[None, :], (m[:, None] < end) & (k[None, :] < K), 0)
             acc = tl.dot(tl.trans(dy), x, acc, input_precision="ieee")
-        tl.store(out_wgrad + (e * N + n[:, None]) * K + k[None, :], acc, (n[:, None] < N) & (k[None, :] < K))
+        tl.store(out_wgrad + (e * N + n[:, None]) * K + k[None, :], acc * SCALE, (n[:, None] < N) & (k[None, :] < K))
 
 
 def _nora_grouped(a: torch.Tensor, grad: torch.Tensor | None = None) -> torch.Tensor:
@@ -107,7 +108,9 @@ class _GroupedNoRA(torch.autograd.Function):
         return _nora_grouped(ctx.saved_tensors[0], grad.contiguous())
 
 
-def _grouped_lora_wgrad(grad_out: torch.Tensor, inp: torch.Tensor, m_indptr: torch.Tensor) -> torch.Tensor:
+def _grouped_lora_wgrad(
+    grad_out: torch.Tensor, inp: torch.Tensor, m_indptr: torch.Tensor, *, scale: float = 1.0
+) -> torch.Tensor:
     experts, n, k = m_indptr.numel() - 1, grad_out.size(1), inp.size(1)
     if not inp.size(0):
         return inp.new_zeros((experts, n, k))
@@ -116,14 +119,14 @@ def _grouped_lora_wgrad(grad_out: torch.Tensor, inp: torch.Tensor, m_indptr: tor
         with torch.autocast("cpu", enabled=False):
             return torch.stack(
                 [
-                    (grad_out[start:end].float().T @ inp[start:end].float()).to(inp.dtype)
+                    ((grad_out[start:end].float().T @ inp[start:end].float()) * scale).to(inp.dtype)
                     for start, end in zip(offsets, offsets[1:])
                 ]
             )
     grad = inp.new_empty((experts, n, k))
     bn, bk = (16 if n <= 16 else 32), (16 if k <= 16 else 64)
     _grouped_lora_wgrad_kernel[(triton.cdiv(n, bn), triton.cdiv(k, bk), experts)](
-        grad_out.contiguous(), inp.contiguous(), m_indptr, grad, n, k, bn, bk, 32
+        grad_out.contiguous(), inp.contiguous(), m_indptr, grad, n, k, bn, bk, 32, scale
     )
     return grad
 
@@ -145,10 +148,18 @@ def _grouped_bf16(
                     if start != end
                 ]
             )
+    # cuDNN caches a plan per row count. EP dispatch changes that count at every
+    # layer. Bucket the allocation and leave all real expert offsets untouched.
+    # cuDNN assigns the zero tail to the last expert. Slice it off before any
+    # projection, loss or weight gradient can consume it.
+    rows = x.size(0)
+    bucket = min(2048, 1 << (rows - 1).bit_length())
+    if padding := -rows % bucket:
+        x = F.pad(x, (0, 0, 0, padding))
     out: torch.Tensor = _flashinfer_op("grouped_mm_bf16")(
         x.contiguous(), weight.contiguous(), m_indptr, out_dtype=out_dtype, backend="cudnn"
     )
-    return out
+    return out[:rows]
 
 
 class _SM120GroupedLoRAFunction(torch.autograd.Function):
@@ -156,20 +167,48 @@ class _SM120GroupedLoRAFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any, x: torch.Tensor, a_eff: torch.Tensor, b: torch.Tensor, m_indptr: torch.Tensor, scaling: float
+        ctx: Any,
+        x: torch.Tensor,
+        a_eff: torch.Tensor,
+        b: torch.Tensor,
+        m_indptr: torch.Tensor,
+        scaling: float,
+        out_dtype: torch.dtype,
     ) -> torch.Tensor:
         h = _grouped_bf16(x, a_eff, m_indptr)
-        ctx.save_for_backward(x, h, a_eff, b, m_indptr)
+        need_x, need_a, need_b = ctx.needs_input_grad[:3]
+        ctx.save_for_backward(
+            x if need_a else None,
+            h if need_b else None,
+            a_eff if need_x else None,
+            b if need_x or need_a else None,
+            m_indptr,
+        )
         ctx.scaling = scaling
-        return _grouped_bf16(h, b, m_indptr) * scaling
+        return _grouped_bf16(h, b, m_indptr, out_dtype=out_dtype).mul_(scaling)
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         x, h, a, b, indptr = ctx.saved_tensors
-        dy = (grad_out * ctx.scaling).contiguous()
-        dh = _grouped_bf16(dy, b.mT, indptr)
-        dx = _grouped_bf16(dh, a.mT, indptr)
-        return dx, _grouped_lora_wgrad(dh, x, indptr), _grouped_lora_wgrad(dy, h, indptr), None, None
+        scale = ctx.scaling
+        # The BF16 path scales dY directly. For FP32 residuals only powers of two
+        # can move through the BF16 cast without rounding the significand.
+        if scale != 1.0 and (grad_out.dtype == torch.bfloat16 or math.frexp(scale)[0] == 0.5):
+            grad_out = grad_out * scale
+            scale = 1.0
+        dy = grad_out.bfloat16().contiguous()
+        dx = da = None
+        if b is not None:
+            if scale == 1.0:
+                dh = _grouped_bf16(dy, b.mT, indptr)
+            else:
+                dh = _grouped_bf16(dy, b.mT, indptr, out_dtype=torch.float32).mul_(scale).bfloat16()
+            if a is not None:
+                dx = _grouped_bf16(dh, a.mT, indptr)
+            if x is not None:
+                da = _grouped_lora_wgrad(dh, x, indptr)
+        db = _grouped_lora_wgrad(dy, h, indptr, scale=scale) if h is not None else None
+        return dx, da, db, None, None, None
 
 
 _WeightVersions = tuple[tuple[int, int], ...]
@@ -196,8 +235,7 @@ def _lora_delta_weight(a: torch.Tensor, b: torch.Tensor, *, use_nora: bool, scal
 def _merge_expert_weights(
     weight: torch.Tensor, a: torch.Tensor, b: torch.Tensor, *, use_nora: bool, scaling: float
 ) -> torch.Tensor:
-    # Use the same per-expert FP32 matmul during training and export. Batched
-    # matmul can round differently and change codes after the BF16 merge.
+    # Match per-expert merge_into rounding when exporting BF16 weights.
     with torch.autocast(weight.device.type, enabled=False):
         merged = torch.empty_like(weight)
         for i, (ai, bi) in enumerate(zip(a.unbind(), b.unbind(), strict=True)):
@@ -424,6 +462,15 @@ class _RWKV7SGroupedLoRA(nn.Module):
         """Return the FP32 A bank with optional per-expert column normalization."""
         return _normalize_nora_a(self.lora_A) if self.use_nora else self.lora_A.float()
 
+    def _forward_grouped(self, x: torch.Tensor, m_indptr: torch.Tensor, *, out_dtype: torch.dtype) -> torch.Tensor:
+        a = self.lora_A
+        if self.use_nora and x.size(0):
+            a = _GroupedNoRA.apply(a) if x.is_cuda else _normalize_nora_a(a)
+        out: torch.Tensor = _SM120GroupedLoRAFunction.apply(
+            x, a.to(x.dtype), self.lora_B.to(x.dtype), m_indptr, self.scaling, out_dtype
+        )
+        return out
+
     def forward(
         self,
         x: torch.Tensor,
@@ -447,11 +494,7 @@ class _RWKV7SGroupedLoRA(nn.Module):
                 from megatron.bridge.models.rwkv7s.rwkv7s_config import _flashinfer_op
 
                 if _flashinfer_op("grouped_mm_bf16") is not None:
-                    a = _GroupedNoRA.apply(self.lora_A) if self.use_nora and x.size(0) else self.lora_A
-                    out: torch.Tensor = _SM120GroupedLoRAFunction.apply(
-                        x, a.to(x.dtype), self.lora_B.to(x.dtype), m_indptr, self.scaling
-                    )
-                    return out
+                    return self._forward_grouped(x, m_indptr, out_dtype=x.dtype)
         if x.size(0) == 0:
             zero = (self.lora_A.sum() + self.lora_B.sum()) * 0 + x.sum()
             return x.new_zeros((0, self.out_features)) + zero.to(x.dtype)
