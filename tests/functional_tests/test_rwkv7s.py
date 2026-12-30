@@ -901,7 +901,24 @@ def test_rwkv7s_weight_only_inference_after_optimizer_step(monkeypatch: pytest.M
         torch.testing.assert_close(model(tokens), expected, rtol=0, atol=0)
 
 
-def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rwkv7s_lora_weight_grad_retains_rank_remainder() -> None:
+    from megatron.bridge.peft.rwkv7 import _grouped_lora_wgrad
+
+    # Identical high parts cancel. Both rank expansion and activation
+    # compression must carry the signed BF16 remainder through dW.
+    ptr = torch.tensor([0, 2, 2, 4], device="cuda", dtype=torch.int32)
+    sign = torch.tensor([1, -1, -1, 1], device="cuda")[:, None]
+    for n, k in ((128, 16), (16, 128)):
+        dy = sign.expand(4, n).bfloat16()
+        x = (1 + sign * 2**-12).expand(4, k)
+        dw = _grouped_lora_wgrad(dy, x, ptr, scale=2.0)
+        assert torch.equal(dw[0], torch.full_like(dw[0], 2**-10))
+        assert dw[1].count_nonzero() == 0
+        assert torch.equal(dw[2], dw[0])
+
+
+@pytest.mark.parametrize("lr", [1e-4, 1.2e-5])
+def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.MonkeyPatch, lr: float) -> None:
     from flashrwkv2 import cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
 
     from megatron.bridge.models.rwkv7s.modeling_rwkv7s import _expert_offsets, _packed_weight
@@ -928,10 +945,12 @@ def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.Monkey
     assert bank.up_fp4 is packed
     model.invalidate_updated_weights(release_frozen=True)
     assert bank.up_fp4 is bank.up_t_fp4 is bank.down_fp4 is bank.down_t_fp4 is None
-    ids = torch.zeros(19, device="cuda", dtype=torch.long)
-    x = torch.randn(19, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    counts = (19, 0, 37, 9)
+    ids = torch.arange(4, device="cuda").repeat_interleave(torch.tensor(counts, device="cuda"))
+    x = torch.randn(sum(counts), config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     with torch.inference_mode():
         baseline = bank._run_local(x, ids)
+        assert bank._run_local(x[:0], ids[:0]).shape == x[:0].shape
     assert torch.equal(packed, bank.up_fp4)
     assert not torch.is_inference(bank.down_t_fp4)
     monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
@@ -941,39 +960,71 @@ def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(monkeypatch: pytest.Monkey
     # induced change through ReLU² and the decoded down bank in FP32.
     ptr = _expert_offsets(ids, bank.local_num_experts)
     up = cmix_grouped_nvfp4_mm(x.detach(), _packed_weight(bank, "up"), *cmix_grouped_nvfp4_layout(ids, ptr))
-    codes, scales, alpha = bank._weight_only_pack("down", bank.down_proj)
-    down = nvfp4_kv_dequantize(codes.flatten(0, 1), scales, alpha.new_ones(1))
-    down = down.view_as(bank.down_proj)[0].float() * alpha[0]
+
+    def decoded(name: str) -> torch.Tensor:
+        weight = getattr(bank, f"{name}_proj")
+        codes, scales, alpha = bank._weight_only_pack(name, weight)
+        unpacked = nvfp4_kv_dequantize(codes.flatten(0, 1), scales, alpha.new_ones(1))
+        return unpacked.view_as(weight).float() * alpha.view(-1, 1, 1)
+
+    def project(rows: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        return torch.cat([part @ w.float().T for part, w in zip(rows.split(counts), weights, strict=True)])
 
     def delta(rows: torch.Tensor, adapter: torch.nn.Module) -> torch.Tensor:
-        return (rows @ adapter.lora_A[0].float().T @ adapter.lora_B[0].float().T) * adapter.scaling
+        return project(project(rows, adapter.lora_A), adapter.lora_B) * adapter.scaling
+
+    up_weight, down = decoded("up"), decoded("down")
 
     def cosine(a: torch.Tensor, b: torch.Tensor) -> float:
         return torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
 
-    opt = torch.optim.AdamW([*bank.up_lora.parameters(), *bank.down_lora.parameters()], lr=1e-4)
+    opt = torch.optim.AdamW([*bank.up_lora.parameters(), *bank.down_lora.parameters()], lr=lr)
     for step in range(3):
         opt.zero_grad(set_to_none=True)
         out = bank._run_local(x, ids)
         assert out.dtype == torch.float32
         assert torch.equal(out[:1], bank._run_local(x[:1], ids[:1]))
-        activated = (up + delta(x.detach().float(), bank.up_lora)).relu().square()
-        expected = (activated - up.relu().square()) @ down.T + delta(activated, bank.down_lora)
+        ref_x = x.detach().float().requires_grad_()
+        # The straight-through derivative uses the original decoded bank.
+        ref_up = up + project(ref_x - ref_x.detach(), up_weight)
+        activated = (ref_up + delta(ref_x, bank.up_lora)).relu().square()
+        expected = project(activated - up.relu().square(), down) + delta(activated, bank.down_lora)
         if step:
-            assert cosine(out - baseline, expected) > 0.98
+            assert cosine(out - baseline, expected) > 0.99999
         grad = torch.randn_like(out)
         factors = (bank.up_lora.lora_B, bank.down_lora.lora_B)
-        target = torch.autograd.grad(expected, factors, grad)
+        if step:
+            factors += (bank.up_lora.lora_A, bank.down_lora.lora_A)
+        ref_dx, *target = torch.autograd.grad(expected, (ref_x, *factors), grad)
         x.grad = None
         out.backward(grad)
         for factor, want in zip(factors, target, strict=True):
-            assert cosine(factor.grad, want) > 0.95
+            assert not factor.grad[1].count_nonzero()
+            for expert in (0, 2, 3):
+                assert cosine(factor.grad[expert], want[expert]) > 0.95
+        assert cosine(x.grad, ref_dx) > 0.95
         assert x.grad.isfinite().all() and x.grad.count_nonzero()
         for adapter in (bank.up_lora, bank.down_lora):
             assert adapter.lora_B.grad.isfinite().all() and adapter.lora_B.grad.count_nonzero()
             if step:
                 assert adapter.lora_A.grad.isfinite().all() and adapter.lora_A.grad.count_nonzero()
         opt.step()
+
+    for disabled, active in ((bank.up_lora, bank.down_lora), (bank.down_lora, bank.up_lora)):
+        opt.zero_grad(set_to_none=True)
+        x.grad = None
+        disabled.disable_adapter_layers()
+        out = bank._run_local(x, ids)
+        out.backward(grad)
+        assert x.grad.isfinite().all() and x.grad.count_nonzero()
+        assert disabled.lora_A.grad is disabled.lora_B.grad is None
+        assert active.lora_A.grad.count_nonzero() and active.lora_B.grad.count_nonzero()
+        with torch.no_grad():
+            disabled.enable_adapter_layers()
+            saved = disabled.lora_B.clone()
+            disabled.lora_B.zero_()
+            assert torch.equal(out, bank._run_local(x, ids))
+            disabled.lora_B.copy_(saved)
 
 
 def test_rwkv7s_flashinfer_mixed_expert_lora() -> None:

@@ -84,7 +84,13 @@ if triton is not None:
             m = i + tl.arange(0, BM)
             dy = tl.load(grad_out + m[:, None] * N + n[None, :], (m[:, None] < end) & (n[None, :] < N), 0)
             x = tl.load(inp + m[:, None] * K + k[None, :], (m[:, None] < end) & (k[None, :] < K), 0)
-            acc = tl.dot(tl.trans(dy), x, acc, input_precision="ieee")
+            if x.dtype == tl.float32 and dy.dtype == tl.bfloat16:
+                high = x.to(tl.bfloat16)
+                low = (x - high.to(tl.float32)).to(tl.bfloat16)
+                acc = tl.dot(tl.trans(dy), high, acc)
+                acc = tl.dot(tl.trans(dy), low, acc)
+            else:
+                acc = tl.dot(tl.trans(dy), x, acc, input_precision="ieee")
         tl.store(out_wgrad + (e * N + n[:, None]) * K + k[None, :], acc * SCALE, (n[:, None] < N) & (k[None, :] < K))
 
 
@@ -113,17 +119,17 @@ def _grouped_lora_wgrad(
 ) -> torch.Tensor:
     experts, n, k = m_indptr.numel() - 1, grad_out.size(1), inp.size(1)
     if not inp.size(0):
-        return inp.new_zeros((experts, n, k))
+        return grad_out.new_zeros((experts, n, k))
     if inp.device.type == "cpu":
         offsets = m_indptr.tolist()
         with torch.autocast("cpu", enabled=False):
             return torch.stack(
                 [
-                    ((grad_out[start:end].float().T @ inp[start:end].float()) * scale).to(inp.dtype)
+                    ((grad_out[start:end].float().T @ inp[start:end].float()) * scale).to(grad_out.dtype)
                     for start, end in zip(offsets, offsets[1:])
                 ]
             )
-    grad = inp.new_empty((experts, n, k))
+    grad = grad_out.new_empty((experts, n, k))
     bn, bk = (16 if n <= 16 else 32), (16 if k <= 16 else 64)
     _grouped_lora_wgrad_kernel[(triton.cdiv(n, bn), triton.cdiv(k, bk), experts)](
         grad_out.contiguous(), inp.contiguous(), m_indptr, grad, n, k, bn, bk, 32, scale
