@@ -1392,12 +1392,12 @@ class _PerTokenNVFP4GroupedFn(torch.autograd.Function):
         transpose: _NVFP4 | None,
         layout: tuple[torch.Tensor, ...],
         indptr: torch.Tensor,
-        base_up: torch.Tensor | None,
+        base_up: tuple[torch.Tensor, ...] | None,
         a: torch.Tensor | None,
         b: torch.Tensor | None,
         scaling: float,
         expert_ids: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, ...]:
         from flashrwkv2 import (
             cmix_grouped_lora_down,
             cmix_grouped_nvfp4_mm,
@@ -1417,9 +1417,9 @@ class _PerTokenNVFP4GroupedFn(torch.autograd.Function):
                 y, frozen = cmix_routed_lora_expand(
                     h, b, up, *routing, block_size=block, scaling=scaling, relu_squared=True, split_output=True
                 )
-            ctx.mark_non_differentiable(frozen)
+            ctx.mark_non_differentiable(*frozen)
         else:
-            frozen = None
+            frozen = ()
             y = cmix_grouped_lora_down(base_up, weight, *routing, block, h, b, scaling)
         ctx.native = transpose is not None
         ctx.save_for_backward(
@@ -1427,10 +1427,10 @@ class _PerTokenNVFP4GroupedFn(torch.autograd.Function):
         )
         ctx.scaling = scaling
         ctx.set_materialize_grads(False)
-        return y, frozen
+        return y, *frozen
 
     @staticmethod
-    def backward(ctx: Any, dy: torch.Tensor, _frozen: None) -> tuple[torch.Tensor | None, ...]:
+    def backward(ctx: Any, dy: torch.Tensor, *_frozen: None) -> tuple[torch.Tensor | None, ...]:
         from flashrwkv2 import cmix_grouped_nvfp4_mm
 
         from megatron.bridge.peft.rwkv7 import _grouped_lora_dgrad, _grouped_lora_wgrad
@@ -1798,7 +1798,7 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
 
         layout = cmix_grouped_nvfp4_layout(expert_ids, indptr)
 
-        def native(name: str, x: torch.Tensor, frozen: torch.Tensor | None = None):
+        def native(name: str, x: torch.Tensor, frozen: tuple[torch.Tensor, ...] | None = None):
             if self.native_nvfp4_lora:
                 if getattr(self, f"{name}_fp4") is None:
                     self.refresh_nvfp4_cache(name)
@@ -1811,8 +1811,8 @@ class _FlashInferNVFP4Experts(_NativeRwkv7sExperts):
                 x, weight, transpose, layout, indptr, frozen, *factors(getattr(self, f"{name}_lora")), expert_ids
             )
 
-        activated, up = native("up", routed)
-        return native("down", activated, up)[0]
+        activated, *up = native("up", routed)
+        return native("down", activated, tuple(up))[0]
 
     def _run_local(self, routed: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
         bf16 = self.up_precision == self.down_precision == "bf16"
