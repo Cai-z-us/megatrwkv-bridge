@@ -917,9 +917,12 @@ def test_rwkv7s_lora_weight_grad_retains_rank_remainder() -> None:
         assert torch.equal(dw[2], dw[0])
 
 
-@pytest.mark.parametrize("lr, use_nora", [(1e-4, False), (1.2e-5, False), (1e-6, False), (1e-6, True)])
+@pytest.mark.parametrize(
+    "lr, use_nora, hidden",
+    [(1e-4, False, 128), (1.2e-5, False, 128), (1e-6, False, 128), (1e-6, True, 128), (1e-6, False, 512)],
+)
 def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(
-    monkeypatch: pytest.MonkeyPatch, lr: float, use_nora: bool
+    monkeypatch: pytest.MonkeyPatch, lr: float, use_nora: bool, hidden: int
 ) -> None:
     from flashrwkv2 import cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
 
@@ -931,6 +934,7 @@ def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(
     pytest.importorskip("flashinfer")
     torch.manual_seed(2026)
     config = _tiny_rwkv7s_config(two_round=True)
+    config.hidden_size = hidden
     config.moe_intermediate_size = 128
     cfg = replace(
         RWKV7SBridge().hf_config_to_model_config(config),
@@ -951,7 +955,8 @@ def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(
     assert bank.up_fp4 is packed
     model.invalidate_updated_weights(release_frozen=True)
     assert bank.up_fp4 is bank.up_t_fp4 is bank.down_fp4 is bank.down_t_fp4 is None
-    counts = (19, 0, 37, 9)
+    # Exercise both sides of the 16 rows per expert dispatch threshold.
+    counts = (19, 0, 36 if hidden == 512 else 37, 9)
     ids = torch.arange(4, device="cuda").repeat_interleave(torch.tensor(counts, device="cuda"))
     x = torch.randn(sum(counts), config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     layout = cmix_grouped_nvfp4_layout(ids, _expert_offsets(ids, 4))
@@ -1044,7 +1049,16 @@ def test_rwkv7s_native_nvfp4_lora_cache_and_gradients(
             disabled.enable_adapter_layers()
             saved = disabled.lora_B.clone()
             disabled.lora_B.zero_()
-            assert torch.equal(out, bank._run_local(x, ids))
+        zero = bank._run_local(x, ids)
+        assert torch.equal(out, zero)
+        dx, da, db, inactive_da, inactive_db = torch.autograd.grad(
+            zero, (x, active.lora_A, active.lora_B, disabled.lora_A, disabled.lora_B), grad
+        )
+        assert torch.equal(dx, x.grad)
+        assert torch.equal(da, active.lora_A.grad)
+        assert torch.equal(db, active.lora_B.grad)
+        assert not inactive_da.count_nonzero() and inactive_db.count_nonzero()
+        with torch.no_grad():
             disabled.lora_B.copy_(saved)
 
 
